@@ -6,7 +6,7 @@
 // BALANCE - CASCADE PID
 // ============================================================================
 
-constexpr float DEF_KP = 210.0f;
+constexpr float DEF_KP = 250.0f;
 constexpr float DEF_KI = 0.0f;
 constexpr float DEF_KD = 5.0f;
 
