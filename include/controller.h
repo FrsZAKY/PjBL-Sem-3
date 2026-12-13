@@ -4,59 +4,80 @@
 #include "types.h"
 
 // ============================================================================
-// CONTROLLER - STATE MACHINE & CONTROL (CORE 1)
-// V8 OPTIMIZED - 500 Hz / 11-bit PWM
+// IP570 V9 HARDWARE OPTIMIZED
+// STATE MACHINE + CONTROLLER
+// Core 1 - Real-Time Control
 // ============================================================================
 
 class Controller {
 
 public:
 
+  // ==========================================================================
+  // 01. CONTROLLER DATA AND PARAMETERS
+  // ==========================================================================
+
   Data d = {};
+
   Params P = {};
+
   AngleMap map = {};
+
   AngleEstimator est;
 
   // ==========================================================================
-  // CART POSITION
+  // 02. CART POSITION AND ENCODER
   // ==========================================================================
 
   double centerRaw = 0;
 
   float prevPos = 0;
+
   float edgeRawVel = 0;
-
-  int lastPwm = 0;
-
-  // OPTIMIZED - High precision PWM
-  float precisePwm = 0;
-  bool preciseValid = false;
 
   bool posPrevOK = false;
 
   // ==========================================================================
-  // CASCADE PID CONTROL
+  // 03. PWM CONTROL
+  // ==========================================================================
+
+  int lastPwm = 0;
+
+  // Float dipertahankan sampai dikonversi
+  // menjadi duty hardware 11-bit.
+
+  float precisePwm = 0;
+
+  bool preciseValid = false;
+
+  // ==========================================================================
+  // 04. PID CONTROLLER
   // ==========================================================================
 
   float integral = 0;
+
   float fricLP = 0;
 
-  float trim = 0;
   float tiltState = 0;
 
   // ==========================================================================
-  // AUTOMATIC TRIM
+  // 05. AUTOMATIC TRIM
   // ==========================================================================
 
+  float trim = 0;
+
   float trimObs = 0;
+
   float trimInt = 0;
 
   float obsV = 0;
+
   float obsTh = 0;
 
   bool obsInit = false;
 
   float goodObs = 0;
+
   float goodInt = 0;
 
   uint32_t quietSince = 0;
@@ -65,74 +86,104 @@ public:
 
   uint32_t balStartMs = 0;
 
+  // ==========================================================================
+  // 06. SYSTEM STATE AND TIMING
+  // ==========================================================================
+
   bool readyTracking = false;
+
   bool saveRequested = false;
 
   uint32_t readySince = 0;
+
   uint32_t nowMs = 0;
+
   uint32_t brakeUntil = 0;
 
   // ==========================================================================
-  // AUTO HOMING
+  // 07. HOMING STATE
   // ==========================================================================
 
   int homeDir = 0;
+
   int homeProgressCount = 0;
 
   float homeStartPos = 0;
+
   float bestDistance = 0;
 
   uint32_t homeSince = 0;
+
   uint32_t progressSince = 0;
 
   uint32_t settleSince = 0;
+
   uint32_t settleQuietSince = 0;
 
   bool settleQuiet = false;
 
   // ==========================================================================
-  // AUTOMATIC TRACK MEASUREMENT
+  // 08. AUTOMATIC TRACK MEASUREMENT
   // ==========================================================================
 
   uint32_t tStepMs = 0;
 
   int tBest = 0;
+
   int tWinCount = 0;
+
   int tStartCount = 0;
+
   int tLeft = 0;
+
   int tMovedLeft = 0;
+
   int tSeek = 0;
+
   int tBoost = 0;
 
   float tCruise = 0;
 
+  // Arah count encoder terhadap gerakan cart.
+
   int tDir = 0;
 
   uint32_t tBestMs = 0;
+
   uint32_t tWinMs = 0;
+
   uint32_t tSlowSince = 0;
 
   uint32_t tFastMs = 0;
 
   int tFastCount = 0;
+
   int tLowWin = 0;
 
   float tCruise50 = 0;
-  float tRates[3] = {0, 0, 0};
+
+  float tRates[3] = {
+    0.0f,
+    0.0f,
+    0.0f
+  };
 
   // ==========================================================================
-  // MANUAL TRACK MEASUREMENT
+  // 09. MANUAL TRACK AND NVS REFERENCE
   // ==========================================================================
 
   int mLeft = 0;
 
+  // Lebar lintasan tersimpan di NVS.
+
   int32_t savedSpan = 0;
+
   int32_t savedSign = 0;
 
   bool forceTrack = false;
 
   // ==========================================================================
-  // MOTOR STALL PROTECTION
+  // 10. MOTOR STALL PROTECTION
   // ==========================================================================
 
   bool stallTracking = false;
@@ -142,40 +193,47 @@ public:
   int stallCount = 0;
 
   // ==========================================================================
-  // SWING UP
+  // 11. SWING UP STATE
   // ==========================================================================
 
   uint32_t swStartMs = 0;
+
   uint32_t swPhaseMs = 0;
+
   uint32_t blindSince = 0;
+
   uint32_t capUntil = 0;
 
   float eHold = -1.0f;
+
   float lastSwingU = 0;
 
   bool swReachedTop = false;
+
   bool swCatching = false;
 
   uint32_t capturedMs = 0;
 
   // ==========================================================================
-  // SWING RECOVERY
+  // 12. SWING RECOVERY
   // ==========================================================================
 
   uint32_t recStartMs = 0;
+
   uint32_t recArriveMs = 0;
+
   uint32_t recQuietSince = 0;
 
   bool recArrived = false;
+
   bool recQuiet = false;
 
   int recDir = 0;
 
-  // OPTIMIZED - Recovery direction protection
   float recBestDistance = 0;
 
   // ==========================================================================
-  // PRBS - SYSTEM IDENTIFICATION
+  // 13. PRBS EXCITATION
   // ==========================================================================
 
   uint16_t lfsr = 0xACE1u;
@@ -185,38 +243,77 @@ public:
   int excVal = 0;
 
   // ==========================================================================
-  // GENERAL CONTROLLER FUNCTIONS
+  // 14. CONTROLLER INITIALIZATION
   // ==========================================================================
+
+  void init(
+      const BootInfo &boot
+  );
+
+  void setParams(
+      const Params &p
+  );
+
+  void refreshMap();
 
   bool trackMenu() const;
 
   bool motionPage() const;
+
+  // Energi pendulum.
 
   float energyOf(
       float thDeg,
       float wDps
   ) const;
 
-  void refreshMap();
-
-  void init(const BootInfo &boot);
-
-  void setParams(const Params &p);
-
   // ==========================================================================
-  // SENSOR PROCESSING
+  // 15. SENSOR PROCESSING
   // ==========================================================================
 
-  void updatePosition(const Sample &s);
+  void updatePosition(
+      const Sample &s
+  );
 
-  void updateSensors(const Sample &s);
-
-  const char *startReason(const Sample &s) const;
-
-  void updateReady(const Sample &s);
+  void updateSensors(
+      const Sample &s
+  );
 
   // ==========================================================================
-  // GENERAL CONTROL & SAFETY
+  // 16. V9 HARDWARE VALIDATION
+  // ==========================================================================
+
+  // Memeriksa validitas:
+  // - ADC DMA
+  // - Data ADC terbaru
+  // - Overflow ADC
+  // - Encoder PCNT
+  // - GPTimer
+  // - Interval sampling
+  // - Stabilitas timing jika diperlukan
+  // - Limit switch
+  //
+  // Return nullptr jika seluruh kondisi valid.
+
+  const char *hardwareReason(
+      const Sample &s,
+      bool requireStable
+  ) const;
+
+  // ==========================================================================
+  // 17. START CONDITION
+  // ==========================================================================
+
+  const char *startReason(
+      const Sample &s
+  ) const;
+
+  void updateReady(
+      const Sample &s
+  );
+
+  // ==========================================================================
+  // 18. GENERAL CONTROLLER FUNCTIONS
   // ==========================================================================
 
   void resetControl();
@@ -230,12 +327,18 @@ public:
 
   void stop();
 
-  const char *edgeRisk(float limit) const;
+  // ==========================================================================
+  // 19. EDGE AND MOTOR PROTECTION
+  // ==========================================================================
 
-  float frictionComp(
-      float u,
-      float dt
-  );
+  // Proteksi berdasarkan estimasi
+  // posisi berhenti cart.
+
+  const char *edgeRisk(
+      float limit
+  ) const;
+
+  // Deteksi motor macet.
 
   bool stallCheck(
       const Sample &s,
@@ -243,29 +346,71 @@ public:
   );
 
   // ==========================================================================
-  // MODE & CALIBRATION
+  // 20. FRICTION COMPENSATION
+  // ==========================================================================
+
+  float frictionComp(
+      float u,
+      float dt
+  );
+
+  // ==========================================================================
+  // 21. V9 MINIMUM PWM MANAGEMENT
+  // ==========================================================================
+
+  // Penerapan minimum PWM secara selektif.
+  //
+  // - PWM nol tetap nol.
+  // - Tidak memaksakan PWM saat proteksi aktif.
+  // - Tidak melampaui PWM_MAX.
+  // - Digunakan sebelum soft limit
+  //   dan proteksi akhir controller.
+  //
+  // Motor driver tidak menaikkan kembali PWM
+  // setelah controller melakukan pembatasan.
+
+  float minimumDrive(
+      float u
+  ) const;
+
+  // ==========================================================================
+  // 22. MODE MANAGEMENT
   // ==========================================================================
 
   void openMode();
 
-  void capture(const Sample &s);
+  // Merekam titik kalibrasi sudut.
 
-  void saved(const StorageResult &result);
+  void capture(
+      const Sample &s
+  );
+
+  // Hasil penyimpanan kalibrasi dari Core 0.
+
+  void saved(
+      const StorageResult &result
+  );
 
   // ==========================================================================
-  // AUTOMATIC TRACK MEASUREMENT
+  // 23. AUTOMATIC TRACK MEASUREMENT
   // ==========================================================================
 
-  void startTrack(const Sample &s);
+  void startTrack(
+      const Sample &s
+  );
 
-  void beginSeek(const Sample &s);
+  void beginSeek(
+      const Sample &s
+  );
 
   void trackEnd(
       const char *why,
       const Sample &s
   );
 
-  void trackTick(const Sample &s);
+  void trackTick(
+      const Sample &s
+  );
 
   void finishTrack(
       const Sample &s,
@@ -274,31 +419,76 @@ public:
   );
 
   // ==========================================================================
-  // MANUAL TRACK MEASUREMENT
+  // 24. MANUAL TRACK MEASUREMENT
   // ==========================================================================
 
-  void captureTrackM(const Sample &s);
+  // START di ujung kiri.
+  // START kembali di ujung kanan.
+  //
+  // Span dan arah encoder disimpan
+  // melalui NVS pada Core 0.
+
+  void captureTrackM(
+      const Sample &s
+  );
 
   // ==========================================================================
-  // AUTO HOMING
+  // 25. RIGHT END REFERENCE
   // ==========================================================================
 
-  void enterSettle(const Sample &s);
+  // Cart diletakkan secara manual di
+  // ujung kanan lintasan.
+  //
+  // Referensi encoder dibentuk kembali
+  // berdasarkan count aktual, savedSpan,
+  // dan savedSign.
+  //
+  // Tidak perlu mengulang Track Manual
+  // jika span tersimpan masih valid.
 
-  void startHome(const Sample &s);
-
-  void homeTick(const Sample &s);
-
-  void settleTick(const Sample &s);
+  bool referenceRight(
+      const Sample &s
+  );
 
   // ==========================================================================
-  // BALANCE - CASCADE PID
+  // 26. HOMING TO CENTER
+  // ==========================================================================
+
+  // confirmedRight hanya true setelah
+  // pengguna mengonfirmasi posisi kanan.
+  //
+  // Homing dari ujung kanan hanya boleh
+  // menggerakkan cart ke arah tengah.
+
+  void startHome(
+      const Sample &s,
+      bool confirmedRight = false
+  );
+
+  void homeTick(
+      const Sample &s
+  );
+
+  void enterSettle(
+      const Sample &s
+  );
+
+  void settleTick(
+      const Sample &s
+  );
+
+  // ==========================================================================
+  // 27. OUTER POSITION CONTROL
   // ==========================================================================
 
   float positionTilt(
       float dt,
       bool catching
   );
+
+  // ==========================================================================
+  // 28. AUTOMATIC TRIM CONTROL
+  // ==========================================================================
 
   void updateTrim(
       float dt,
@@ -307,12 +497,40 @@ public:
 
   void keepGoodTrim();
 
-  int excitation(uint32_t ms);
+  // ==========================================================================
+  // 29. EXCITATION SIGNAL
+  // ==========================================================================
 
-  void startBalance(const Sample &s);
+  int excitation(
+      uint32_t ms
+  );
 
   // ==========================================================================
-  // SWING RECOVERY
+  // 30. PID BALANCE CONTROL
+  // ==========================================================================
+
+  void startBalance(
+      const Sample &s
+  );
+
+  void balanceTick(
+      const Sample &s
+  );
+
+  // ==========================================================================
+  // 31. SWING UP CONTROL
+  // ==========================================================================
+
+  void startSwing(
+      const Sample &s
+  );
+
+  void swingTick(
+      const Sample &s
+  );
+
+  // ==========================================================================
+  // 32. SWING UP RECOVERY
   // ==========================================================================
 
   bool swingRecover(
@@ -320,24 +538,12 @@ public:
       const char *why
   );
 
-  void recoverTick(const Sample &s);
+  void recoverTick(
+      const Sample &s
+  );
 
   // ==========================================================================
-  // BALANCE CONTROL LOOP
-  // ==========================================================================
-
-  void balanceTick(const Sample &s);
-
-  // ==========================================================================
-  // ENERGY-BASED SWING UP
-  // ==========================================================================
-
-  void startSwing(const Sample &s);
-
-  void swingTick(const Sample &s);
-
-  // ==========================================================================
-  // COMMAND & STATE MACHINE
+  // 33. COMMAND AND STATE MACHINE
   // ==========================================================================
 
   void go(
@@ -350,5 +556,18 @@ public:
       char cmd
   );
 
-  bool motorActive(uint32_t ms) const;
+  // ==========================================================================
+  // 34. MOTOR ACTIVE STATUS
+  // ==========================================================================
+
+  // true  = driver aktif.
+  // false = coast, EN LOW.
+  //
+  // Jika aktif dan PWM nol,
+  // motor berada dalam kondisi brake.
+
+  bool motorActive(
+      uint32_t ms
+  ) const;
+
 };

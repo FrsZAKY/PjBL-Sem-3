@@ -4,33 +4,121 @@
 #include <Arduino.h>
 #include <driver/pulse_cnt.h>
 
+#include "types.h"
+
 // ============================================================================
-// HARDWARE ENCODER
+// IP570 V9 HARDWARE OPTIMIZED
+// MOTOR, ADC DMA, ENCODER
+// ============================================================================
+
+// ============================================================================
+// 01. HARDWARE ENCODER - PCNT
 // ============================================================================
 
 extern pcnt_unit_handle_t encoder;
 
+// Inisialisasi hardware quadrature encoder.
+void setupEncoder();
+
 // ============================================================================
-// MOTOR CONTROL
+// 02. MOTOR OUTPUT DIAGNOSTICS
 // ============================================================================
 
-// Motor bebas, EN LOW
+struct MotorOutput {
+
+  // Perintah awal dari controller.
+  float command = 0.0f;
+
+  // PWM yang diterapkan dalam satuan kontrol.
+  // Range: -1023 sampai +1023.
+  float applied = 0.0f;
+
+  // PWM hardware LEDC bertanda.
+  // Range: -2047 sampai +2047.
+  int hardware = 0;
+
+  // Duty cycle aktual.
+  float dutyPct = 0.0f;
+
+  // Status output motor.
+  bool enabled = false;
+
+  // Status pengereman aktif.
+  bool braking = false;
+
+  // Status keberhasilan output PWM.
+  bool valid = false;
+};
+
+// ============================================================================
+// 03. MOTOR CONTROL - LEDC 11 BIT
+// ============================================================================
+
+// Motor bebas / EN LOW.
 void motorCoast();
 
-// Motor aktif dengan PWM 11-bit
-// Input float menggunakan skala kontrol -1023 hingga +1023
-// Return true jika PWM berhasil diterapkan
+// Mengirim PWM ke motor.
+//
+// Input menggunakan satuan kontrol legacy.
+// Nilai dikonversi menjadi PWM hardware 11-bit.
+//
+// Positif = kanan.
+// Negatif = kiri.
+// Nol     = active brake.
+//
+// Return false apabila output gagal.
 bool motorDrive(float pwm);
 
+// Mengambil informasi output motor terakhir.
+// Dipanggil dari task kontrol Core 1.
+MotorOutput getMotorOutput();
+
 // ============================================================================
-// ADC - ANGLE SENSOR
+// 04. ADC CONTINUOUS DMA
 // ============================================================================
 
-// 16 sampel dengan metode trimmed mean
+// Inisialisasi ADC Continuous DMA.
+//
+// GPIO34 menggunakan ADC1.
+// Resolusi 12-bit.
+// Sampling mengikuti ADC_SAMPLE_HZ pada config.h.
+bool setupADC();
+
+// Mengaktifkan akuisisi ADC DMA.
+bool startADC();
+
+// Menghentikan akuisisi ADC DMA.
+bool stopADC();
+
+// Memeriksa status driver ADC.
+bool adcRunning();
+
+// Mengambil sampel ADC terbaru tanpa menunggu
+// konversi analogRead secara berurutan.
+//
+// Menghasilkan trimmed mean dan informasi:
+// - validitas data
+// - umur data
+// - data baru
+// - overflow
+// - jumlah sampel
+// - kesalahan pembacaan
+AdcReading readADCContinuous();
+
+// ============================================================================
+// 05. LEGACY ADC INTERFACE
+// ============================================================================
+
+// Dipertahankan untuk kompatibilitas fungsi lama.
+// Implementasi menggunakan hasil ADC DMA.
+// Return -1 apabila data tidak valid.
 int readADC();
 
 // ============================================================================
-// HARDWARE PCNT ENCODER
+// 06. ADC BUFFER MANAGEMENT
 // ============================================================================
 
-void setupEncoder();
+// Mengosongkan data ADC lama dan mereset filter.
+// Dipanggil oleh pemilik driver saat motor OFF,
+// misalnya setelah operasi NVS.
+bool resetADCBuffer();
