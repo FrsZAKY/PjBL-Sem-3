@@ -22,17 +22,17 @@
 
 // ============================================================================
 // IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
+// Algorithm V8 + Hardware V9
 //
-// Core 1 : GPTimer, ADC DMA, PCNT, Controller, PWM
-// Core 0 : OLED, Serial, NVS, Parameter Management
+// Core 1 : Real-Time Control 500 Hz
+// Core 0 : Monitoring, OLED, Serial, NVS
 //
-// Algorithm : Original V8
-// Hardware  : V9 Optimized
-//
-// Initial control validation : 200 Hz / 5 ms
-// Final target               : 500 Hz / 2 ms
+// GPTimer    : 500 Hz / 2 ms
+// ADC DMA    : 32 kHz
+// PWM        : 20 kHz / 11-bit
+// Telemetry  : 500 Hz target
+// Serial     : 921600 baud
 // ============================================================================
-
 
 // ============================================================================
 // 01. GLOBAL QUEUES AND TASK HANDLES
@@ -56,18 +56,13 @@ TaskHandle_t monitorHandle = nullptr;
 SemaphoreHandle_t flashLock = nullptr;
 
 static SemaphoreHandle_t paramGuard = nullptr;
-
-// Diakses ketika flashLock dipegang.
-
 static uint32_t flashEpoch = 0;
-
 
 // ============================================================================
 // 02. HARDWARE GPTIMER
 // ============================================================================
 
 gptimer_handle_t controlTimer = nullptr;
-
 SemaphoreHandle_t controlTickSemaphore = nullptr;
 
 static bool timerRunning = false;
@@ -82,7 +77,6 @@ struct TimerSnapshot {
   uint32_t sequence;
   uint32_t timestampUs;
 };
-
 
 // ============================================================================
 // 03. GPTIMER INTERRUPT
@@ -100,8 +94,6 @@ static bool IRAM_ATTR onControlAlarm(
   uint32_t now = uint32_t(esp_timer_get_time());
 
   portENTER_CRITICAL_ISR(&timerMux);
-
-  // Hindari warning volatile increment.
 
   timerSequence = timerSequence + 1u;
   timerTimestampUs = now;
@@ -131,13 +123,11 @@ static TimerSnapshot getTimerSnapshot() {
   return result;
 }
 
-
 // ============================================================================
 // 04. INITIALIZE GPTIMER
 // ============================================================================
 
 bool setupControlTimer() {
-
   if (controlTimer != nullptr)
     return true;
 
@@ -153,8 +143,7 @@ bool setupControlTimer() {
   cfg.resolution_hz = CONTROL_TIMER_HZ;
 
   esp_err_t err = gptimer_new_timer(
-      &cfg,
-      &controlTimer
+      &cfg, &controlTimer
   );
 
   if (err != ESP_OK) {
@@ -165,7 +154,6 @@ bool setupControlTimer() {
   }
 
   gptimer_event_callbacks_t callbacks = {};
-
   callbacks.on_alarm = onControlAlarm;
 
   err = gptimer_register_event_callbacks(
@@ -189,8 +177,7 @@ bool setupControlTimer() {
   alarm.flags.auto_reload_on_alarm = true;
 
   err = gptimer_set_alarm_action(
-      controlTimer,
-      &alarm
+      controlTimer, &alarm
   );
 
   if (err != ESP_OK) {
@@ -214,13 +201,11 @@ bool setupControlTimer() {
   return true;
 }
 
-
 // ============================================================================
 // 05. START AND STOP GPTIMER
 // ============================================================================
 
 bool startControlTimer() {
-
   if (!controlTimer || !controlTickSemaphore)
     return false;
 
@@ -248,14 +233,11 @@ bool startControlTimer() {
 }
 
 bool stopControlTimer() {
-
   if (!controlTimer)
     return false;
 
   if (!timerRunning)
     return true;
-
-  // Jangan menghentikan timer saat motor aktif.
 
   if (getMotorOutput().enabled)
     return false;
@@ -269,7 +251,6 @@ bool stopControlTimer() {
 
   return true;
 }
-
 
 // ============================================================================
 // 06. PID TUNING BUTTONS
@@ -287,10 +268,8 @@ static char pidButtons(
     uint32_t ms
 ) {
   const bool released =
-      !startRaw &&
-      !stopRaw &&
-      !x.startBtn.down &&
-      !x.stopBtn.down;
+      !startRaw && !stopRaw &&
+      !x.startBtn.down && !x.stopBtn.down;
 
   if (serialStop) {
     x.pidGesture = PID_GESTURE_RELEASE;
@@ -304,31 +283,26 @@ static char pidButtons(
     return 0;
   }
 
-  // Kedua tombol = batal.
+  // Kedua tombol: batal.
 
   if ((startRaw && stopRaw) ||
       (x.pidGesture == PID_GESTURE_START && stopRaw) ||
       (x.pidGesture == PID_GESTURE_STOP && startRaw)) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
-
     return 'S';
   }
 
   if (x.pidGesture == PID_GESTURE_IDLE) {
-
     if (x.startBtn.pressed &&
-        !stopRaw &&
-        !x.stopBtn.down) {
+        !stopRaw && !x.stopBtn.down) {
 
       x.pidGesture = PID_GESTURE_START;
       x.pidPressMs = ms;
 
-    } else if (
-        x.stopBtn.pressed &&
-        !startRaw &&
-        !x.startBtn.down
-    ) {
+    } else if (x.stopBtn.pressed &&
+               !startRaw && !x.startBtn.down) {
+
       x.pidGesture = PID_GESTURE_STOP;
       x.pidPressMs = ms;
     }
@@ -336,8 +310,8 @@ static char pidButtons(
     return 0;
   }
 
-  // START pendek: tambah nilai.
-  // START panjang: pindah parameter.
+  // START pendek: tambah.
+  // START panjang: parameter berikutnya.
 
   if (x.pidGesture == PID_GESTURE_START &&
       x.startBtn.released) {
@@ -345,12 +319,11 @@ static char pidButtons(
     x.pidGesture = PID_GESTURE_RELEASE;
 
     return uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
-        ? '>'
-        : '+';
+        ? '>' : '+';
   }
 
-  // STOP pendek: kurangi nilai.
-  // STOP panjang: simpan NVS.
+  // STOP pendek: kurangi.
+  // STOP panjang: simpan.
 
   if (x.pidGesture == PID_GESTURE_STOP &&
       x.stopBtn.released) {
@@ -358,20 +331,17 @@ static char pidButtons(
     x.pidGesture = PID_GESTURE_RELEASE;
 
     return uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
-        ? 'V'
-        : '-';
+        ? 'V' : '-';
   }
 
   return 0;
 }
-
 
 // ============================================================================
 // 07. TIMING STABILITY
 // ============================================================================
 
 static void resetTimingStability(ControlCtx &x) {
-
   x.timingStable = false;
   x.timingTracking = false;
 }
@@ -381,7 +351,6 @@ static void updateTimingStability(
     bool valid,
     uint32_t ms
 ) {
-
   if (!valid) {
     resetTimingStability(x);
     return;
@@ -397,13 +366,11 @@ static void updateTimingStability(
       >= TIMING_READY_MS;
 }
 
-
 // ============================================================================
 // 08. HARDWARE PERFORMANCE DIAGNOSTICS
 // ============================================================================
 
 static void publishDiagnostics(ControlCtx &x) {
-
   Controller &c = *x.c;
 
   MotorOutput motor = getMotorOutput();
@@ -424,7 +391,6 @@ static void publishDiagnostics(ControlCtx &x) {
   c.d.timerTimeouts = x.timerTimeouts;
 
   c.d.timingStable = x.timingStable;
-
   c.d.controlHzActual = x.controlHzActual;
 
   // ADC DMA.
@@ -446,20 +412,17 @@ static void publishDiagnostics(ControlCtx &x) {
   c.d.pwmDutyPct = motor.dutyPct;
 
   c.d.motorOn = motor.enabled;
-
   c.d.pwm = int(lroundf(motor.applied));
 
   x.pwmApplied = motor.applied;
   x.pwmHardware = motor.hardware;
 }
 
-
 // ============================================================================
 // 09. CORE 1 INITIALIZATION
 // ============================================================================
 
 void controlInit(ControlCtx &x) {
-
   static Controller controller;
 
   x.c = &controller;
@@ -468,8 +431,7 @@ void controlInit(ControlCtx &x) {
 
   BootInfo boot = {};
 
-  // Tunggu NVS dan loading screen selesai.
-  // Motor tetap OFF.
+  // Tunggu loading screen dan NVS selesai.
 
   xQueueReceive(
       bootQueue,
@@ -479,10 +441,9 @@ void controlInit(ControlCtx &x) {
 
   x.c->init(boot);
 
-  // ADC DMA dimiliki Core 1.
+  // ADC DMA di Core 1.
 
   if (!setupADC() || !startADC()) {
-
     motorCoast();
 
     x.c->d.status = "ADC INIT FAIL";
@@ -491,17 +452,15 @@ void controlInit(ControlCtx &x) {
     x.c->d.adcDataOK = false;
 
     xQueueOverwrite(telemetry, &x.c->d);
-
     return;
   }
 
-  // GPTimer dimiliki Core 1.
+  // Hardware timer di Core 1.
 
   if (!setupControlTimer() ||
       !startControlTimer()) {
 
     motorCoast();
-
     stopADC();
 
     x.c->d.status = "TIMER INIT FAIL";
@@ -509,7 +468,6 @@ void controlInit(ControlCtx &x) {
     x.c->d.timerOK = false;
 
     xQueueOverwrite(telemetry, &x.c->d);
-
     return;
   }
 
@@ -519,19 +477,18 @@ void controlInit(ControlCtx &x) {
   x.nextTelemUs = x.prevUs;
 
   x.perfWindowStartUs = x.prevUs;
+  x.perfWindowCycles = 0;
 
   x.lastTimerSequence = 0;
 
   resetTimingStability(x);
 }
 
-
 // ============================================================================
 // 10. HARDWARE TIMER TIMEOUT
 // ============================================================================
 
 static void handleTimerTimeout(ControlCtx &x) {
-
   Controller &c = *x.c;
 
   ++x.timerTimeouts;
@@ -542,9 +499,6 @@ static void handleTimerTimeout(ControlCtx &x) {
   x.startPending = false;
   x.stopPending = false;
   x.blocked = true;
-
-  // Flash lock hanya boleh dipegang Core 0
-  // ketika motor sudah OFF.
 
   if (xSemaphoreTake(flashLock, 0) != pdTRUE)
     return;
@@ -581,26 +535,22 @@ static void handleTimerTimeout(ControlCtx &x) {
   x.pwmCommand = 0;
 
   x.controlHzActual = 0;
-
   x.perfWindowStartUs = micros();
   x.perfWindowCycles = 0;
 
   xQueueReset(commands);
 
   publishDiagnostics(x);
-
   xQueueOverwrite(telemetry, &c.d);
 
   xSemaphoreGive(flashLock);
 }
-
 
 // ============================================================================
 // 11. RECOVERY AFTER NVS WRITE
 // ============================================================================
 
 static bool recoverAfterFlash(ControlCtx &x) {
-
   static uint32_t lastFlashEpoch = 0;
 
   if (lastFlashEpoch == flashEpoch)
@@ -609,8 +559,6 @@ static bool recoverAfterFlash(ControlCtx &x) {
   lastFlashEpoch = flashEpoch;
 
   Controller &c = *x.c;
-
-  // NVS write hanya diperbolehkan saat motor OFF.
 
   motorCoast();
 
@@ -636,7 +584,6 @@ static bool recoverAfterFlash(ControlCtx &x) {
   c.d.timerOK = false;
 
   x.adcReading = {};
-
   x.pwmCommand = 0;
 
   x.adcInvalidCycles = 0;
@@ -646,12 +593,9 @@ static bool recoverAfterFlash(ControlCtx &x) {
   x.stopPending = false;
   x.blocked = true;
 
-  // Jangan mengeksekusi START yang tertunda
-  // selama operasi flash.
-
   xQueueReset(commands);
 
-  // Sinkronisasi kembali dengan GPTimer.
+  // Sinkronisasi ulang scheduler.
 
   xSemaphoreTake(controlTickSemaphore, 0);
 
@@ -662,13 +606,16 @@ static bool recoverAfterFlash(ControlCtx &x) {
 
   x.nextTelemUs = x.prevUs;
 
+  x.perfWindowStartUs = x.prevUs;
+  x.perfWindowCycles = 0;
+  x.controlHzActual = 0;
+
   publishDiagnostics(x);
 
   xQueueOverwrite(telemetry, &c.d);
 
   return true;
 }
-
 
 // ============================================================================
 // 12. NORMAL BUTTON PROCESSING
@@ -681,17 +628,14 @@ static char processButtons(
     bool serialStop,
     uint32_t ms
 ) {
-
   Controller &c = *x.c;
 
   x.startBtn.update(startRaw, ms);
   x.stopBtn.update(stopRaw, ms);
 
   if (!x.armed &&
-      !startRaw &&
-      !stopRaw &&
-      !x.startBtn.down &&
-      !x.stopBtn.down &&
+      !startRaw && !stopRaw &&
+      !x.startBtn.down && !x.stopBtn.down &&
       ms >= DEBOUNCE_MS) {
 
     x.armed = true;
@@ -702,17 +646,8 @@ static char processButtons(
   xQueueReceive(commands, &cmd, 0);
 
   if (pidPage(c.d.page)) {
-
     cmd = c.d.page == PID_TUNE
-
-        ? pidButtons(
-            x,
-            startRaw,
-            stopRaw,
-            serialStop,
-            ms
-          )
-
+        ? pidButtons(x, startRaw, stopRaw, serialStop, ms)
         : 0;
 
     x.startPending = false;
@@ -725,7 +660,6 @@ static char processButtons(
       (stopRaw && c.d.page != MENU && !x.blocked) ||
       (stopRaw && startRaw && !x.blocked)
   ) {
-
     cmd = 'S';
 
     x.blocked = true;
@@ -736,49 +670,38 @@ static char processButtons(
     xQueueReset(commands);
 
   } else if (x.blocked) {
-
     if (cmd != 'S')
       cmd = 0;
 
     x.startPending = false;
     x.stopPending = false;
 
-    if (!startRaw &&
-        !stopRaw &&
-        !x.startBtn.down &&
-        !x.stopBtn.down) {
+    if (!startRaw && !stopRaw &&
+        !x.startBtn.down && !x.stopBtn.down) {
 
       x.blocked = false;
     }
 
   } else if (x.armed) {
-
     if (x.startBtn.pressed &&
-        !stopRaw &&
-        !x.stopBtn.down) {
+        !stopRaw && !x.stopBtn.down) {
 
       x.startPending = true;
     }
 
     if (x.stopBtn.pressed &&
         c.d.page == MENU &&
-        !startRaw &&
-        !x.startBtn.down) {
+        !startRaw && !x.startBtn.down) {
 
       x.stopPending = true;
     }
 
-    if (x.stopBtn.released &&
-        x.stopPending) {
-
+    if (x.stopBtn.released && x.stopPending) {
       x.stopPending = false;
-
       cmd = 'N';
     }
 
-    if (x.startBtn.released &&
-        x.startPending) {
-
+    if (x.startBtn.released && x.startPending) {
       x.startPending = false;
 
       if (!stopRaw && !x.stopBtn.down)
@@ -786,7 +709,6 @@ static char processButtons(
     }
 
     if (stopRaw || x.stopBtn.down) {
-
       x.startPending = false;
 
       if (cmd != 'S')
@@ -794,16 +716,14 @@ static char processButtons(
     }
 
   } else if (cmd != 'S') {
-
     cmd = 0;
   }
 
   return cmd;
 }
 
-
 // ============================================================================
-// 13. TELEMETRY PUBLICATION
+// 13. TELEMETRY PUBLICATION - 500 Hz
 // ============================================================================
 
 static void publishTelemetry(
@@ -811,17 +731,27 @@ static void publishTelemetry(
     const Sample &s,
     uint32_t now
 ) {
-
   Controller &c = *x.c;
 
-  if (!telemQueue ||
-      int32_t(now - x.nextTelemUs) < 0)
+  if (!telemQueue)
     return;
 
-  uint32_t behind = now - x.nextTelemUs;
+  // Jika TELEM_US == SAMPLE_US:
+  // satu baris data untuk setiap siklus kontrol.
+  //
+  // Tidak menggunakan timestamp sebagai syarat
+  // tambahan agar jitter kecil tidak melewatkan
+  // satu baris telemetri.
 
-  x.nextTelemUs +=
-      (behind / TELEM_US + 1u) * TELEM_US;
+  if (TELEM_US > SAMPLE_US) {
+    if (int32_t(now - x.nextTelemUs) < 0)
+      return;
+
+    uint32_t behind = now - x.nextTelemUs;
+
+    x.nextTelemUs +=
+        (behind / TELEM_US + 1u) * TELEM_US;
+  }
 
   TelemRow r = {};
 
@@ -833,34 +763,22 @@ static void publishTelemetry(
   r.phase = c.d.swPhase;
 
   r.flags =
-
       (c.d.thetaOK ? F_THETA : 0) |
-
       (c.d.rawOK ? F_RAW : 0) |
-
       (c.d.referenced ? F_REF : 0) |
-
       (s.encOK ? F_ENC : 0) |
-
       (s.timingOK && c.d.timerOK ? F_TIME : 0) |
-
       (c.d.calibrated ? F_CAL : 0) |
-
       (c.d.trackOK ? F_TRACK : 0) |
-
       (c.d.motorOn ? F_MOTOR : 0);
 
   r.adc = s.adc;
   r.count = s.count;
 
-  // PWM aktual setelah kuantisasi hardware.
-
   r.pwm = c.d.pwm;
-
   r.exc = c.d.exc;
 
   r.theta = c.d.thetaOK ? c.d.theta : NAN;
-
   r.omega = c.d.omega;
 
   r.raw = c.d.rawOK ? c.d.rawTheta : NAN;
@@ -874,32 +792,30 @@ static void publishTelemetry(
   r.energy = c.d.energy;
   r.dtMs = c.d.dtMs;
 
+  // Non-blocking:
+  // Core 1 tidak menunggu Core 0 mengirim Serial.
+
   if (xQueueSend(telemQueue, &r, 0) != pdTRUE)
     ++x.dropped;
 
   ++x.seq;
 }
 
-
 // ============================================================================
 // 14. REAL-TIME CONTROL CYCLE - CORE 1
 // ============================================================================
 
 void controlStep(ControlCtx &x) {
-
   Controller &c = *x.c;
 
   if (!x.timerStarted) {
-
     motorCoast();
-
     vTaskDelay(pdMS_TO_TICKS(100));
-
     return;
   }
 
   // --------------------------------------------------------------------------
-  // WAIT GPTIMER INTERRUPT
+  // WAIT GPTIMER
   // --------------------------------------------------------------------------
 
   if (xSemaphoreTake(
@@ -908,7 +824,6 @@ void controlStep(ControlCtx &x) {
       ) != pdTRUE) {
 
     handleTimerTimeout(x);
-
     return;
   }
 
@@ -921,8 +836,6 @@ void controlStep(ControlCtx &x) {
     return;
 
   x.lastTimerSequence = trigger.sequence;
-
-  // Tidak menjalankan PID catch-up secara berturut-turut.
 
   if (elapsedTicks > 1)
     x.timerMissedTicks += elapsedTicks - 1;
@@ -939,9 +852,7 @@ void controlStep(ControlCtx &x) {
   x.intervalUs = interval;
 
   x.jitterUs = interval > SAMPLE_US
-
       ? interval - SAMPLE_US
-
       : SAMPLE_US - interval;
 
   if (x.jitterUs > x.jitterMaxUs)
@@ -952,7 +863,6 @@ void controlStep(ControlCtx &x) {
   // --------------------------------------------------------------------------
 
   if (xSemaphoreTake(flashLock, 0) != pdTRUE) {
-
     resetTimingStability(x);
 
     x.startPending = false;
@@ -962,13 +872,8 @@ void controlStep(ControlCtx &x) {
     return;
   }
 
-  // Recovery dilakukan pada siklus tersendiri
-  // agar operasi reset ADC tidak mengganggu PID.
-
   if (recoverAfterFlash(x)) {
-
     xSemaphoreGive(flashLock);
-
     return;
   }
 
@@ -983,13 +888,9 @@ void controlStep(ControlCtx &x) {
       ulTaskNotifyTake(pdTRUE, 0) > 0;
 
   if ((stopRaw || serialStop) && c.motionPage()) {
-
     if (!motorDrive(0)) {
-
       c.nowMs = ms;
-
       c.fail("PWM BRAKE FAIL");
-
       motorCoast();
     }
   }
@@ -997,26 +898,20 @@ void controlStep(ControlCtx &x) {
   const Page before = c.d.page;
 
   char cmd = processButtons(
-      x,
-      startRaw,
-      stopRaw,
-      serialStop,
-      ms
+      x, startRaw, stopRaw, serialStop, ms
   );
 
   // --------------------------------------------------------------------------
-  // ACQUIRE ADC DMA
+  // ADC CONTINUOUS DMA
   // --------------------------------------------------------------------------
 
   x.adcReading = readADCContinuous();
 
   if (x.adcReading.valid) {
-
     x.adcInvalidCycles = 0;
     x.adcStaleCycles = 0;
 
   } else {
-
     ++x.adcInvalidCycles;
 
     if (!x.adcReading.fresh)
@@ -1032,9 +927,7 @@ void controlStep(ControlCtx &x) {
   if ((x.adcReading.overflow ||
        !adcRunning() ||
        x.adcInvalidCycles >= 4) &&
-
       !c.motorActive(ms) &&
-
       !getMotorOutput().enabled) {
 
     adcRestarted = true;
@@ -1075,17 +968,11 @@ void controlStep(ControlCtx &x) {
   Sample s = {};
 
   s.adc = x.adcReading.valid
-      ? x.adcReading.value
-      : -1;
+      ? x.adcReading.value : -1;
 
   s.encOK =
-
       encoder != nullptr &&
-
-      pcnt_unit_get_count(
-          encoder,
-          &s.count
-      ) == ESP_OK;
+      pcnt_unit_get_count(encoder, &s.count) == ESP_OK;
 
   s.dt = dt;
   s.ms = ms;
@@ -1107,54 +994,36 @@ void controlStep(ControlCtx &x) {
       digitalRead(LIMIT_R) == LOW;
 
   // --------------------------------------------------------------------------
-  // GPTIMER VALIDATION
+  // TIMING VALIDATION
   // --------------------------------------------------------------------------
 
   bool intervalOK =
-
       isfinite(dt) &&
-
       dt >= DT_MIN &&
-
       dt <= DT_MAX;
 
   bool alarmOK =
-
       elapsedTicks == 1 &&
-
       uint32_t(now - trigger.timestampUs)
       < CONTROL_DEADLINE_US;
 
   s.timerOK = alarmOK;
 
   s.timingOK =
-
       intervalOK &&
-
       alarmOK &&
-
       !adcRestarted;
 
   if (!intervalOK || !alarmOK)
     ++x.timingFaults;
 
-  // Hardware ADC yang valid tetap diperbolehkan
-  // meskipun pendulum berada pada sektor buta.
-
   updateTimingStability(
-
       x,
-
       s.timingOK &&
-
       s.adcDataOK &&
-
       s.adcFresh &&
-
       !s.adcOverflow &&
-
       s.encOK,
-
       ms
   );
 
@@ -1172,22 +1041,16 @@ void controlStep(ControlCtx &x) {
       xSemaphoreTake(paramGuard, 0) == pdTRUE;
 
   if (guard) {
-
     if (xQueueReceive(paramQueue, &np, 0) == pdTRUE)
       c.setParams(np);
 
   } else if (
-
       cmd == 'P' ||
-
       (cmd == 'A' &&
        c.d.page == MENU &&
        c.d.menu == MODE_PID)
-
   ) {
-
     cmd = 0;
-
     c.d.status = "PARAM BUSY - RETRY";
   }
 
@@ -1198,11 +1061,8 @@ void controlStep(ControlCtx &x) {
   PidTuneResult pidResult = {};
 
   if (xQueueReceive(
-          pidSaveResultQueue,
-          &pidResult,
-          0
+          pidSaveResultQueue, &pidResult, 0
       ) == pdTRUE &&
-
       c.d.page == PID_SAVING) {
 
     if (pidResult.ok &&
@@ -1220,9 +1080,7 @@ void controlStep(ControlCtx &x) {
       c.d.status = "PID SAVED";
 
     } else {
-
       c.d.page = PID_TUNE;
-
       c.d.status = "PID SAVE FAIL";
     }
 
@@ -1241,33 +1099,20 @@ void controlStep(ControlCtx &x) {
   StorageResult result = {};
 
   if (xQueueReceive(
-          saveResultQueue,
-          &result,
-          0
+          saveResultQueue, &result, 0
       ) == pdTRUE) {
 
     c.saved(result);
-
     cmd = 0;
   }
 
   // --------------------------------------------------------------------------
-  // EXECUTE ORIGINAL V8 CONTROLLER
+  // ORIGINAL V8 CONTROLLER
   // --------------------------------------------------------------------------
-
-  // Controller V8.1/V9.1 menangani:
   //
-  // - State machine
-  // - Syarat START
-  // - Kalibrasi
-  // - Homing
-  // - Cascade PID
-  // - Automatic Trim
-  // - Energy-Based Swing
-  // - Swing Recovery
-  // - Validasi hardware
-  //
-  // Tidak ada algoritma PID tambahan di sini.
+  // Tidak ada perubahan rumus PID atau Swing.
+  // Controller menerima dt aktual.
+  // --------------------------------------------------------------------------
 
   c.tick(s, cmd);
 
@@ -1285,23 +1130,15 @@ void controlStep(ControlCtx &x) {
     candidate.kd = c.d.pidKd;
 
     if (!paramsValid(candidate) ||
-
-        xQueueSend(
-            pidSaveQueue,
-            &candidate,
-            0
-        ) != pdTRUE) {
+        xQueueSend(pidSaveQueue, &candidate, 0) != pdTRUE) {
 
       c.d.page = PID_TUNE;
-
       c.d.status = "PID SAVE FAIL";
     }
   }
 
   if (before != c.d.page &&
-
-      (pidPage(before) ||
-       pidPage(c.d.page))) {
+      (pidPage(before) || pidPage(c.d.page))) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
 
@@ -1317,17 +1154,13 @@ void controlStep(ControlCtx &x) {
   // --------------------------------------------------------------------------
 
   if (c.saveRequested) {
-
     c.saveRequested = false;
 
     if (xQueueSend(
-            saveQueue,
-            &c.d.draft,
-            0
+            saveQueue, &c.d.draft, 0
         ) != pdTRUE) {
 
       c.d.page = MENU;
-
       c.d.status = "SAVE QUEUE ERROR";
     }
   }
@@ -1336,117 +1169,93 @@ void controlStep(ControlCtx &x) {
   // FINAL STOP CHECK
   // --------------------------------------------------------------------------
 
-  bool stopHeld =
-
-      stopRaw ||
-
-      serialStop ||
-
-      digitalRead(BTN_STOP) == LOW ||
-
+  bool lateSerialStop =
       ulTaskNotifyTake(pdTRUE, 0) > 0;
+
+  bool stopHeld =
+      stopRaw ||
+      serialStop ||
+      lateSerialStop ||
+      digitalRead(BTN_STOP) == LOW;
+
+  if (lateSerialStop) {
+    x.blocked = true;
+    x.startPending = false;
+    x.stopPending = false;
+    xQueueReset(commands);
+  }
 
   if (stopHeld && c.motionPage())
     c.stop();
 
   // --------------------------------------------------------------------------
-  // DEADLINE CHECK BEFORE MOTOR OUTPUT
+  // CONTROL DEADLINE
   // --------------------------------------------------------------------------
 
   bool deadlineMissed =
-
-      uint32_t(
-          micros() - trigger.timestampUs
-      ) >= CONTROL_DEADLINE_US ||
-
+      uint32_t(micros() - trigger.timestampUs)
+      >= CONTROL_DEADLINE_US ||
       getTimerSnapshot().sequence != trigger.sequence;
 
   if (deadlineMissed) {
-
     ++x.overruns;
 
     resetTimingStability(x);
 
     c.d.timerOK = false;
 
-    if (c.motionPage() ||
-        c.d.page == SETTLING) {
-
+    if (c.motionPage() || c.d.page == SETTLING)
       c.fail("CONTROL DEADLINE");
-    }
 
     c.readyTracking = false;
     c.d.ready = false;
   }
 
   // --------------------------------------------------------------------------
-  // MOTOR OUTPUT
+  // MOTOR OUTPUT - ORIGINAL V8 LOGIC
   // --------------------------------------------------------------------------
-
-  // Output float dari controller langsung
-  // dikonversi menjadi PWM 11-bit.
-  //
-  // Tidak ada minimum PWM paksa.
-  // Tidak ada deadband tambahan.
-  // Tidak ada perubahan algoritma PID.
 
   x.pwmCommand = 0;
 
   bool active = c.motorActive(ms);
 
   if (!active) {
-
     motorCoast();
 
   } else if (
-
       stopHeld ||
-
       deadlineMissed ||
-
       !c.motionPage()
-
   ) {
-
-    // Active brake.
-
     if (!motorDrive(0)) {
-
       c.fail("PWM BRAKE FAIL");
-
       motorCoast();
     }
 
   } else {
-
     x.pwmCommand = c.preciseValid
-
         ? c.precisePwm
-
         : float(c.d.pwm);
 
+    // Float PWM dikonversi langsung ke 11-bit.
+    // Tidak ada minimum PWM paksa.
+
     if (!motorDrive(x.pwmCommand)) {
-
       c.fail("PWM OUTPUT FAIL");
-
       motorCoast();
     }
   }
 
   // --------------------------------------------------------------------------
-  // DEADLINE CHECK AFTER MOTOR OUTPUT
+  // CHECK DEADLINE AFTER OUTPUT
   // --------------------------------------------------------------------------
 
   bool lateAfterOutput =
-
-      uint32_t(
-          micros() - trigger.timestampUs
-      ) >= CONTROL_DEADLINE_US ||
-
+      uint32_t(micros() - trigger.timestampUs)
+      >= CONTROL_DEADLINE_US ||
       getTimerSnapshot().sequence != trigger.sequence;
 
   if (lateAfterOutput && !deadlineMissed) {
-
     ++x.overruns;
 
     resetTimingStability(x);
@@ -1455,7 +1264,6 @@ void controlStep(ControlCtx &x) {
     c.d.ready = false;
 
     if (c.motionPage()) {
-
       c.fail("OUTPUT DEADLINE");
 
       if (!motorDrive(0))
@@ -1473,22 +1281,17 @@ void controlStep(ControlCtx &x) {
       now - x.perfWindowStartUs;
 
   if (perfElapsed >= 1000000u) {
-
     x.controlHzActual =
-
         float(x.perfWindowCycles) *
-
         1000000.0f /
-
         float(perfElapsed);
 
     x.perfWindowStartUs = now;
-
     x.perfWindowCycles = 0;
   }
 
   // --------------------------------------------------------------------------
-  // UPDATE DIAGNOSTICS AND TELEMETRY
+  // TELEMETRY AND DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   x.execUs = micros() - now;
@@ -1498,20 +1301,19 @@ void controlStep(ControlCtx &x) {
 
   publishDiagnostics(x);
 
+  // Satu baris untuk setiap controlStep.
+
   publishTelemetry(x, s, now);
 
-  // Periksa overhead publikasi telemetri.
+  // --------------------------------------------------------------------------
+  // CHECK TELEMETRY OVERHEAD
+  // --------------------------------------------------------------------------
 
   if (!deadlineMissed &&
       !lateAfterOutput &&
-
-      (
-          uint32_t(
-              micros() - trigger.timestampUs
-          ) >= CONTROL_DEADLINE_US ||
-
-          getTimerSnapshot().sequence != trigger.sequence
-      )) {
+      (uint32_t(micros() - trigger.timestampUs)
+       >= CONTROL_DEADLINE_US ||
+       getTimerSnapshot().sequence != trigger.sequence)) {
 
     ++x.overruns;
 
@@ -1521,7 +1323,6 @@ void controlStep(ControlCtx &x) {
     c.d.ready = false;
 
     if (c.motionPage()) {
-
       c.fail("TELEMETRY DEADLINE");
 
       if (!motorDrive(0))
@@ -1547,17 +1348,15 @@ void controlStep(ControlCtx &x) {
 
   xSemaphoreGive(flashLock);
 
-  // Tidak menggunakan delay untuk menentukan
-  // periode PID. Siklus berikutnya menunggu GPTimer.
+  // Siklus berikutnya menunggu GPTimer.
+  // Tidak menggunakan delay untuk periode PID.
 }
-
 
 // ============================================================================
 // 15. CONTROL TASK ENTRY - CORE 1
 // ============================================================================
 
 void controlTask(void *) {
-
   static ControlCtx x;
 
   controlInit(x);
@@ -1566,36 +1365,24 @@ void controlTask(void *) {
     controlStep(x);
 }
 
-
 // ============================================================================
 // 16. SERIAL PARAMETER INTERFACE - CORE 0
 // ============================================================================
 
 void printParams(const Params &p) {
-
   char b[640];
 
-  int n = snprintf(
-      b,
-      sizeof(b),
-      "P"
-  );
+  int n = snprintf(b, sizeof(b), "P");
 
   for (int i = 0;
-       i < PTAB_N &&
-       n < int(sizeof(b)) - 24;
+       i < PTAB_N && n < int(sizeof(b)) - 24;
        ++i) {
 
     n += snprintf(
-
         b + n,
-
         sizeof(b) - n,
-
         ",%s=%.4g",
-
         PTAB[i].name,
-
         double(p.*(PTAB[i].field))
     );
   }
@@ -1604,10 +1391,7 @@ void printParams(const Params &p) {
 }
 
 void printHelp() {
-
-  Serial.println(
-      "I,A=START N=NEXT S=STOP"
-  );
+  Serial.println("I,A=START N=NEXT S=STOP");
 
   Serial.println(
       "I,GO BAL|SWING|TRACK|TRACKM|CAL|PID|MENU"
@@ -1629,11 +1413,9 @@ void printHelp() {
 }
 
 void sendCommand(char c) {
-
   if (commands)
     xQueueSend(commands, &c, 0);
 }
-
 
 // ============================================================================
 // 17. SAFE NVS OPERATION
@@ -1643,37 +1425,23 @@ static bool beginIdleWrite(
     bool calibration = false,
     bool pid = false
 ) {
-
   if (xSemaphoreTake(flashLock, 0) != pdTRUE)
     return false;
 
   Data d = {};
 
   bool ok =
-
-      xQueuePeek(
-          telemetry,
-          &d,
-          0
-      ) == pdTRUE &&
-
+      xQueuePeek(telemetry, &d, 0) == pdTRUE &&
       !d.motorOn &&
-
       (
           pid
-
           ? d.page == PID_SAVING
-
           : calibration
-
             ? d.page == SAVING
-
-            : (
-                d.page == MENU ||
-                d.page == LIVE ||
-                d.page == CONFIRM ||
-                d.page == TRACKM
-              )
+            : (d.page == MENU ||
+               d.page == LIVE ||
+               d.page == CONFIRM ||
+               d.page == TRACKM)
       );
 
   if (!ok)
@@ -1683,15 +1451,10 @@ static bool beginIdleWrite(
 }
 
 static void endIdleWrite() {
-
-  // Beritahu Core 1 bahwa operasi flash selesai.
-  // Core 1 akan reset buffer ADC DMA.
-
   ++flashEpoch;
 
   xSemaphoreGive(flashLock);
 }
-
 
 // ============================================================================
 // 18. SAFE PARAMETER PUBLICATION
@@ -1702,7 +1465,6 @@ static bool publishParams(
     const Params &np,
     bool requireIdle = false
 ) {
-
   if (!paramsValid(np) ||
       xSemaphoreTake(paramGuard, 0) != pdTRUE)
     return false;
@@ -1710,38 +1472,19 @@ static bool publishParams(
   Data latest = {};
 
   bool ok =
-
-      xQueuePeek(
-          telemetry,
-          &latest,
-          0
-      ) == pdTRUE &&
-
+      xQueuePeek(telemetry, &latest, 0) == pdTRUE &&
       !pidPage(latest.page);
 
   if (requireIdle) {
-
-    ok =
-
-        ok &&
-
-        !latest.motorOn &&
-
-        (
-            latest.page == MENU ||
-            latest.page == LIVE ||
-            latest.page == CONFIRM
-        );
+    ok = ok &&
+         !latest.motorOn &&
+         (latest.page == MENU ||
+          latest.page == LIVE ||
+          latest.page == CONFIRM);
   }
 
   if (ok) {
-
-    ok =
-
-        xQueueOverwrite(
-            paramQueue,
-            &np
-        ) == pdTRUE;
+    ok = xQueueOverwrite(paramQueue, &np) == pdTRUE;
 
     if (ok)
       m.params = np;
@@ -1752,18 +1495,15 @@ static bool publishParams(
   return ok;
 }
 
-
 // ============================================================================
 // 19. SERIAL COMMAND HANDLER
 // ============================================================================
 
 void handleLine(MonitorCtx &m, char *line) {
-
   while (*line == ' ')
     ++line;
 
   for (char *p = line; *p; ++p) {
-
     if (*p >= 'a' && *p <= 'z')
       *p -= 32;
   }
@@ -1773,32 +1513,25 @@ void handleLine(MonitorCtx &m, char *line) {
   if (!tok)
     return;
 
-  // --------------------------------------------------------------------------
-  // STOP
-  // --------------------------------------------------------------------------
+  // STOP.
 
   if (!strcmp(tok, "S") ||
       !strcmp(tok, "STOP")) {
 
     if (controlHandle) {
-
       xQueueReset(commands);
-
       xTaskNotifyGive(controlHandle);
     }
 
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // START / NEXT
-  // --------------------------------------------------------------------------
+  // START / NEXT.
 
   if (!strcmp(tok, "A") ||
       !strcmp(tok, "START")) {
 
     sendCommand('A');
-
     return;
   }
 
@@ -1806,16 +1539,12 @@ void handleLine(MonitorCtx &m, char *line) {
       !strcmp(tok, "NEXT")) {
 
     sendCommand('N');
-
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // GO MODE
-  // --------------------------------------------------------------------------
+  // GO MODE.
 
   if (!strcmp(tok, "GO")) {
-
     char *w = strtok(nullptr, " \t");
 
     if (!w)
@@ -1847,28 +1576,17 @@ void handleLine(MonitorCtx &m, char *line) {
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // ZERO ANGLE
-  // --------------------------------------------------------------------------
+  // ZERO.
 
   if (!strcmp(tok, "ZERO")) {
-
     bool idle =
-
         !m.d.motorOn &&
-
-        (
-            m.d.page == MENU ||
-            m.d.page == LIVE ||
-            m.d.page == CONFIRM
-        );
+        (m.d.page == MENU ||
+         m.d.page == LIVE ||
+         m.d.page == CONFIRM);
 
     if (!idle) {
-
-      Serial.println(
-          "I,ZERO DITOLAK: STOP MOTOR DULU"
-      );
-
+      Serial.println("I,ZERO DITOLAK: STOP MOTOR DULU");
       return;
     }
 
@@ -1876,19 +1594,12 @@ void handleLine(MonitorCtx &m, char *line) {
         !m.d.thetaOK ||
         fabsf(m.d.theta) > 15.0f) {
 
-      Serial.println(
-          "I,ZERO DITOLAK: SUDUT INVALID"
-      );
-
+      Serial.println("I,ZERO DITOLAK: SUDUT INVALID");
       return;
     }
 
     if (fabsf(m.d.omega) > 25.0f) {
-
-      Serial.println(
-          "I,ZERO DITOLAK: TAHAN PENDULUM DIAM"
-      );
-
+      Serial.println("I,ZERO DITOLAK: TAHAN PENDULUM DIAM");
       return;
     }
 
@@ -1896,17 +1607,13 @@ void handleLine(MonitorCtx &m, char *line) {
 
     np.zoff = fclamp(
         np.zoff + m.d.theta,
-        -15.0f,
-        15.0f
+        -15.0f, 15.0f
     );
 
     if (!paramsValid(np) ||
         !publishParams(m, np, true)) {
 
-      Serial.println(
-          "I,ZERO GAGAL / PARAM BUSY"
-      );
-
+      Serial.println("I,ZERO GAGAL / PARAM BUSY");
       return;
     }
 
@@ -1918,37 +1625,22 @@ void handleLine(MonitorCtx &m, char *line) {
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // AUTOMATIC TRIM
-  // --------------------------------------------------------------------------
+  // TRIM.
 
   if (!strcmp(tok, "TRIM")) {
-
     bool idle =
-
         !m.d.motorOn &&
-
-        (
-            m.d.page == MENU ||
-            m.d.page == LIVE ||
-            m.d.page == CONFIRM
-        );
+        (m.d.page == MENU ||
+         m.d.page == LIVE ||
+         m.d.page == CONFIRM);
 
     if (!idle) {
-
-      Serial.println(
-          "I,TRIM DITOLAK: STOP MOTOR DULU"
-      );
-
+      Serial.println("I,TRIM DITOLAK: STOP MOTOR DULU");
       return;
     }
 
     if (fabsf(m.d.trim) < 0.05f) {
-
-      Serial.println(
-          "I,TRIM = 0: BALANCE DULU"
-      );
-
+      Serial.println("I,TRIM = 0: BALANCE DULU");
       return;
     }
 
@@ -1956,17 +1648,13 @@ void handleLine(MonitorCtx &m, char *line) {
 
     np.zoff = fclamp(
         np.zoff + m.d.trim,
-        -15.0f,
-        15.0f
+        -15.0f, 15.0f
     );
 
     if (!paramsValid(np) ||
         !publishParams(m, np, true)) {
 
-      Serial.println(
-          "I,TRIM GAGAL / PARAM BUSY"
-      );
-
+      Serial.println("I,TRIM GAGAL / PARAM BUSY");
       return;
     }
 
@@ -1978,21 +1666,15 @@ void handleLine(MonitorCtx &m, char *line) {
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // TRACK SPAN
-  // --------------------------------------------------------------------------
+  // SPAN.
 
   if (!strcmp(tok, "SPAN")) {
-
     char *w = strtok(nullptr, " \t");
 
     if (w &&
-
-        (
-            !strcmp(w, "HAPUS") ||
-            !strcmp(w, "RESET") ||
-            !strcmp(w, "0")
-        )) {
+        (!strcmp(w, "HAPUS") ||
+         !strcmp(w, "RESET") ||
+         !strcmp(w, "0"))) {
 
       sendCommand('X');
 
@@ -2004,7 +1686,6 @@ void handleLine(MonitorCtx &m, char *line) {
     }
 
     if (m.d.savedSpan > 0) {
-
       Serial.printf(
           "I,SPAN=%ld count arah=%ld\n",
           long(m.d.savedSpan),
@@ -2012,23 +1693,16 @@ void handleLine(MonitorCtx &m, char *line) {
       );
 
     } else {
-
-      Serial.println(
-          "I,BELUM ADA SPAN: TRACK MANUAL"
-      );
+      Serial.println("I,BELUM ADA SPAN: TRACK MANUAL");
     }
 
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // GET / HELP
-  // --------------------------------------------------------------------------
+  // GET / HELP.
 
   if (!strcmp(tok, "GET")) {
-
     printParams(m.params);
-
     return;
   }
 
@@ -2036,63 +1710,38 @@ void handleLine(MonitorCtx &m, char *line) {
       !strcmp(tok, "?")) {
 
     printHelp();
-
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // DEFAULT PARAMETERS
-  // --------------------------------------------------------------------------
+  // DEFAULT.
 
   if (!strcmp(tok, "DEFAULT")) {
-
     if (!publishParams(m, defaultParams())) {
-
-      Serial.println(
-          "I,PARAM BUSY / PID TUNING"
-      );
-
+      Serial.println("I,PARAM BUSY / PID TUNING");
       return;
     }
 
-    Serial.println(
-        "I,PARAM DEFAULT (BELUM DISIMPAN)"
-    );
+    Serial.println("I,PARAM DEFAULT (BELUM DISIMPAN)");
 
     printParams(m.params);
-
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // SAVE PARAMETERS
-  // --------------------------------------------------------------------------
+  // SAVE.
 
   if (!strcmp(tok, "SAVE")) {
-
     bool idle =
-
         m.d.page == MENU ||
-
         m.d.page == LIVE ||
-
         m.d.page == CONFIRM;
 
     if (!idle || m.d.motorOn) {
-
-      Serial.println(
-          "I,SAVE DITOLAK: STOP MOTOR DULU"
-      );
-
+      Serial.println("I,SAVE DITOLAK: STOP MOTOR DULU");
       return;
     }
 
     if (!beginIdleWrite()) {
-
-      Serial.println(
-          "I,SAVE BUSY - TRY AGAIN"
-      );
-
+      Serial.println("I,SAVE BUSY - TRY AGAIN");
       return;
     }
 
@@ -2101,37 +1750,22 @@ void handleLine(MonitorCtx &m, char *line) {
     endIdleWrite();
 
     Serial.println(
-
-        ok
-
-        ? "I,PARAM SAVED"
-
-        : "I,PARAM SAVE FAIL"
+        ok ? "I,PARAM SAVED" : "I,PARAM SAVE FAIL"
     );
 
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // SET PARAMETER
-  // --------------------------------------------------------------------------
+  // SET.
 
   if (!strcmp(tok, "SET")) {
-
     char *name = strtok(nullptr, " \t=");
-
     char *val = strtok(nullptr, " \t=");
 
-    int i = name
-        ? findParam(name)
-        : -1;
+    int i = name ? findParam(name) : -1;
 
     if (i < 0 || !val) {
-
-      Serial.println(
-          "I,SET GAGAL: NAMA INVALID"
-      );
-
+      Serial.println("I,SET GAGAL: NAMA INVALID");
       return;
     }
 
@@ -2140,23 +1774,15 @@ void handleLine(MonitorCtx &m, char *line) {
     float v = strtof(val, &end);
 
     if (end == val ||
-
         *end != '\0' ||
-
         !isfinite(v) ||
-
         v < PTAB[i].lo ||
-
         v > PTAB[i].hi) {
 
       Serial.printf(
-
           "I,SET GAGAL: %s harus %.4g..%.4g\n",
-
           PTAB[i].name,
-
           double(PTAB[i].lo),
-
           double(PTAB[i].hi)
       );
 
@@ -2167,11 +1793,7 @@ void handleLine(MonitorCtx &m, char *line) {
         !strcasecmp(PTAB[i].name, "ZOFF");
 
     if (zoff && m.d.motorOn) {
-
-      Serial.println(
-          "I,ZOFF HANYA SAAT MOTOR OFF"
-      );
-
+      Serial.println("I,ZOFF HANYA SAAT MOTOR OFF");
       return;
     }
 
@@ -2180,48 +1802,31 @@ void handleLine(MonitorCtx &m, char *line) {
     np.*(PTAB[i].field) = v;
 
     if (!paramsValid(np)) {
-
-      Serial.println(
-          "I,SET GAGAL: KOMBINASI INVALID"
-      );
-
+      Serial.println("I,SET GAGAL: KOMBINASI INVALID");
       return;
     }
 
     if (!publishParams(m, np, zoff)) {
-
-      Serial.println(
-          "I,PARAM BUSY / PID TUNING"
-      );
-
+      Serial.println("I,PARAM BUSY / PID TUNING");
       return;
     }
 
     printParams(m.params);
-
     return;
   }
 
-  Serial.println(
-      "I,PERINTAH TIDAK DIKENAL (HELP)"
-  );
+  Serial.println("I,PERINTAH TIDAK DIKENAL (HELP)");
 }
 
-
 // ============================================================================
-// 20. STATUS SERIAL - ORIGINAL FORMAT
+// 20. STATUS SERIAL
 // ============================================================================
 
 void printStatus(const Data &d) {
-
-  char out[192];
+  char out[256];
 
   int len = snprintf(
-
-      out,
-
-      sizeof(out),
-
+      out, sizeof(out),
       "S,%u,%u,%d,%d,%d,%d,%d,%d,"
       "%.0f,%.1f,%.1f,%.1f,%s,%s,%s\n",
 
@@ -2243,67 +1848,44 @@ void printStatus(const Data &d) {
       double(d.edgeHi),
 
       d.status ? d.status : "-",
-
       d.reason ? d.reason : "-",
-
       d.mapWhy ? d.mapWhy : "-"
   );
 
-  if (len > 0) {
-
+  if (len > 0 && len < int(sizeof(out))) {
     Serial.write(
-
         reinterpret_cast<const uint8_t *>(out),
-
-        size_t(
-
-            len < int(sizeof(out))
-
-            ? len
-
-            : int(sizeof(out)) - 1
-        )
+        size_t(len)
     );
   }
 }
 
-
 // ============================================================================
-// 21. PERFORMANCE DIAGNOSTICS - V9.1
+// 21. PERFORMANCE DIAGNOSTICS
 // ============================================================================
 
 static void printPerformance(const Data &d) {
 
-  // Format PERF lama tetap tersedia.
-
   Serial.printf(
-
       "I,PERF target=%luus dt=%.3fms "
       "execMax=%luus jitterMax=%luus "
       "overruns=%lu timingFaults=%lu "
       "drop=%lu heap=%lu\n",
 
       (unsigned long)SAMPLE_US,
-
       double(d.dtMs),
 
       (unsigned long)d.execMaxUs,
-
       (unsigned long)d.jitterMaxUs,
-
       (unsigned long)d.overruns,
-
       (unsigned long)d.timingFaults,
-
       (unsigned long)d.telemDropped,
-
       (unsigned long)ESP.getFreeHeap()
   );
 
   // GPTimer.
 
   Serial.printf(
-
       "I,V9 hz=%.1f interval=%luus "
       "exec=%luus jitter=%luus "
       "timer=%d stable=%d "
@@ -2312,50 +1894,39 @@ static void printPerformance(const Data &d) {
       double(d.controlHzActual),
 
       (unsigned long)d.controlIntervalUs,
-
       (unsigned long)d.controlExecUs,
-
       (unsigned long)d.controlJitterUs,
 
       int(d.timerOK),
-
       int(d.timingStable),
 
       (unsigned long)d.timerMissedTicks,
-
       (unsigned long)d.timerTimeouts
   );
 
   // ADC DMA.
 
   Serial.printf(
-
       "I,ADC valid=%d fresh=%d "
       "age=%luus samples=%lu "
       "overflow=%lu errors=%lu\n",
 
       int(d.adcDataOK),
-
       int(d.adcFresh),
 
       (unsigned long)d.adcAgeUs,
-
       (unsigned long)d.adcTotalSamples,
-
       (unsigned long)d.adcOverflows,
-
       (unsigned long)d.adcReadErrors
   );
 
   // PWM output.
 
   Serial.printf(
-
       "I,PWM cmd=%.2f applied=%.2f "
       "hw=%d duty=%.2f%% EN=%d\n",
 
       double(d.pwmCommand),
-
       double(d.pwmApplied),
 
       d.pwmHardware,
@@ -2364,24 +1935,36 @@ static void printPerformance(const Data &d) {
 
       int(d.motorOn)
   );
-}
 
+  // Serial telemetry queue monitoring.
+
+  Serial.printf(
+      "I,TELEM target=%luHz queue=%u/%d "
+      "dropped=%lu txFree=%d baud=%lu\n",
+
+      (unsigned long)(1000000u / TELEM_US),
+
+      unsigned(uxQueueMessagesWaiting(telemQueue)),
+
+      TELEM_QUEUE_LEN,
+
+      (unsigned long)d.telemDropped,
+
+      Serial.availableForWrite(),
+
+      (unsigned long)SERIAL_BAUD
+  );
+}
 
 // ============================================================================
 // 22. MONITOR INITIALIZATION - CORE 0
 // ============================================================================
 
 void monitorInit(MonitorCtx &m) {
-
   paramGuard = xSemaphoreCreateMutex();
 
   if (!paramGuard) {
-
-    Serial.println(
-        "I,PARAM MUTEX FAIL - MOTOR OFF"
-    );
-
-    // Core 1 tetap menunggu bootQueue.
+    Serial.println("I,PARAM MUTEX FAIL - MOTOR OFF");
 
     for (;;)
       vTaskDelay(pdMS_TO_TICKS(1000));
@@ -2396,19 +1979,15 @@ void monitorInit(MonitorCtx &m) {
   bool migrated = false;
 
   boot.calOK = loadAngleCal(
-      boot.cal,
-      migrated
+      boot.cal, migrated
   );
 
   boot.params = defaultParams();
 
-  boot.paramsNVS = loadParams(
-      boot.params
-  );
+  boot.paramsNVS = loadParams(boot.params);
 
   bool spanOK = loadSpan(
-      boot.span,
-      boot.spanSign
+      boot.span, boot.spanSign
   );
 
   m.nvsSpan = boot.span;
@@ -2425,37 +2004,23 @@ void monitorInit(MonitorCtx &m) {
   // OLED INITIALIZATION
   // --------------------------------------------------------------------------
 
-  Wire.begin(
-      SDA_PIN,
-      SCL_PIN
-  );
+  Wire.begin(SDA_PIN, SCL_PIN);
 
   oled.setI2CAddress(0x3C << 1);
-
   oled.setBusClock(400000);
-
   oled.begin();
 
   oled.setPowerSave(0);
 
   // --------------------------------------------------------------------------
-  // LOADING SCREEN KELOMPOK C1
-  // --------------------------------------------------------------------------
-  //
-  // Logo ITS + DTEO.
-  // Core 1 belum menjalankan GPTimer dan ADC DMA.
-  // Motor tetap OFF.
+  // LOADING SCREEN
   // --------------------------------------------------------------------------
 
-  Serial.println(
-      "I,SPLASH SCREEN START"
-  );
+  Serial.println("I,SPLASH SCREEN START");
 
   showSplashScreen();
 
-  Serial.println(
-      "I,SPLASH SCREEN COMPLETE"
-  );
+  Serial.println("I,SPLASH SCREEN COMPLETE");
 
   // --------------------------------------------------------------------------
   // RELEASE CORE 1
@@ -2467,40 +2032,23 @@ void monitorInit(MonitorCtx &m) {
       portMAX_DELAY
   );
 
-  // --------------------------------------------------------------------------
-  // NVS DIAGNOSTICS
-  // --------------------------------------------------------------------------
-
   Serial.println(
-
       boot.calOK
-
-      ? (
-          migrated
-
-          ? "I,KALIBRASI V1 DIMUAT"
-
-          : "I,KALIBRASI DIMUAT"
-        )
-
+      ? (migrated
+         ? "I,KALIBRASI V1 DIMUAT"
+         : "I,KALIBRASI DIMUAT")
       : "I,BELUM ADA KALIBRASI"
   );
 
   Serial.println(
-
       boot.paramsNVS
-
       ? "I,PARAMETER DIMUAT DARI NVS"
-
       : "I,PARAMETER DEFAULT"
   );
 
   if (spanOK) {
-
     Serial.printf(
-
         "I,SPAN TERSIMPAN=%ld count\n",
-
         long(boot.span)
     );
 
@@ -2509,158 +2057,36 @@ void monitorInit(MonitorCtx &m) {
     );
 
   } else {
-
-    Serial.println(
-        "I,BELUM ADA SPAN: TRACK MANUAL"
-    );
+    Serial.println("I,BELUM ADA SPAN: TRACK MANUAL");
   }
 
   Serial.printf(
-
-      "I,V9.1 ORIGINAL V8 LOGIC CONTROL=%luHz "
-      "PERIOD=%luus ADC=%luHz PWM=%d-bit\n",
+      "I,V9.1 CONTROL=%luHz PERIOD=%luus "
+      "ADC=%luHz PWM=%d-bit TELEMETRY=%luHz "
+      "BAUD=%lu\n",
 
       (unsigned long)CONTROL_HZ,
-
       (unsigned long)SAMPLE_US,
-
       (unsigned long)ADC_SAMPLE_HZ,
 
-      PWM_BITS
+      PWM_BITS,
+
+      (unsigned long)(1000000u / TELEM_US),
+      (unsigned long)SERIAL_BAUD
   );
 
   printHelp();
-
   printParams(m.params);
 }
 
-
 // ============================================================================
-// 23. MONITOR TASK CYCLE - CORE 0
+// 23. SERIAL INPUT PROCESSING
 // ============================================================================
 
-void monitorStep(MonitorCtx &m) {
-
-  // --------------------------------------------------------------------------
-  // PID SAVE REQUEST
-  // --------------------------------------------------------------------------
-
-  Params pidRequest = {};
-
-  if (
-
-      xQueuePeek(
-          pidSaveQueue,
-          &pidRequest,
-          0
-      ) == pdTRUE &&
-
-      beginIdleWrite(false, true)
-
-  ) {
-
-    xQueueReceive(
-        pidSaveQueue,
-        &pidRequest,
-        0
-    );
-
-    PidTuneResult result = {};
-
-    result.params = pidRequest;
-
-    result.ok =
-
-        paramsValid(pidRequest) &&
-
-        saveParams(pidRequest);
-
-    if (result.ok)
-      m.params = pidRequest;
-
-    xQueueOverwrite(
-        pidSaveResultQueue,
-        &result
-    );
-
-    endIdleWrite();
-
-    Serial.println(
-
-        result.ok
-
-        ? "I,PID SAVED TO NVS"
-
-        : "I,PID SAVE FAIL - OLD PID KEPT"
-    );
-
-    if (result.ok)
-      printParams(m.params);
-  }
-
-  // --------------------------------------------------------------------------
-  // CALIBRATION SAVE REQUEST
-  // --------------------------------------------------------------------------
-
-  AngleCal request = {};
-
-  if (
-
-      xQueuePeek(
-          saveQueue,
-          &request,
-          0
-      ) == pdTRUE &&
-
-      beginIdleWrite(true)
-
-  ) {
-
-    xQueueReceive(
-        saveQueue,
-        &request,
-        0
-    );
-
-    StorageResult result =
-        saveAngleCal(request);
-
-    xQueueOverwrite(
-        saveResultQueue,
-        &result
-    );
-
-    endIdleWrite();
-
-    Serial.println(
-
-        result.ok
-
-        ? "I,NVS CAL SAVE OK"
-
-        : "I,NVS CAL SAVE FAIL"
-    );
-  }
-
-  // --------------------------------------------------------------------------
-  // READ LATEST CONTROLLER DATA
-  // --------------------------------------------------------------------------
-
-  if (xQueuePeek(
-          telemetry,
-          &m.d,
-          0
-      ) == pdTRUE) {
-
-    m.gotData = true;
-  }
-
-  uint32_t ms = millis();
-
-  // --------------------------------------------------------------------------
-  // SERIAL COMMAND ACQUISITION
-  // --------------------------------------------------------------------------
-
+static void readSerialCommands(
+    MonitorCtx &m,
+    uint32_t ms
+) {
   for (int i = 0;
        i < 128 && Serial.available();
        ++i) {
@@ -2670,9 +2096,7 @@ void monitorStep(MonitorCtx &m) {
     m.lastCharMs = ms;
 
     if (ch == '\n' || ch == '\r') {
-
       if (m.lineLen > 0) {
-
         m.line[m.lineLen] = 0;
 
         handleLine(m, m.line);
@@ -2683,13 +2107,9 @@ void monitorStep(MonitorCtx &m) {
     } else if (
         m.lineLen < int(sizeof(m.line)) - 1
     ) {
-
       m.line[m.lineLen++] = ch;
     }
   }
-
-  // Serial Monitor tanpa newline:
-  // satu huruf diproses setelah 40 ms.
 
   if (m.lineLen == 1 &&
       uint32_t(ms - m.lastCharMs) > 40) {
@@ -2700,43 +2120,35 @@ void monitorStep(MonitorCtx &m) {
 
     m.lineLen = 0;
   }
+}
 
-  // --------------------------------------------------------------------------
-  // SERIAL TELEMETRY - ORIGINAL CSV FORMAT
-  // --------------------------------------------------------------------------
+// ============================================================================
+// 24. HIGH-SPEED SERIAL TELEMETRY - CORE 0
+// ============================================================================
 
-  TelemRow r;
+static void drainTelemetry() {
+  TelemRow r = {};
 
-  char out[192];
+  char out[256];
 
-  for (
+  for (int n = 0; n < TELEM_DRAIN; ++n) {
 
-      int n = 0;
+    // Peek terlebih dahulu.
+    // Data tetap di queue apabila TX buffer penuh.
 
-      n < TELEM_DRAIN &&
+    if (xQueuePeek(telemQueue, &r, 0) != pdTRUE)
+      break;
 
-      xQueueReceive(
-          telemQueue,
-          &r,
-          0
-      ) == pdTRUE;
-
-      ++n
-
-  ) {
+    // Format CSV V8 dipertahankan.
 
     int len = snprintf(
-
-        out,
-
-        sizeof(out),
+        out, sizeof(out),
 
         "D,%lu,%lu,%u,%u,%u,%u,%d,%d,"
         "%.2f,%.1f,%.2f,%.2f,%.1f,%d,"
         "%.1f,%.2f,%.3f,%.2f,%d\n",
 
         (unsigned long)r.seq,
-
         (unsigned long)r.us,
 
         unsigned(r.page),
@@ -2750,6 +2162,7 @@ void monitorStep(MonitorCtx &m) {
         double(r.theta),
         double(r.omega),
         double(r.raw),
+
         double(r.pos),
         double(r.vel),
 
@@ -2763,56 +2176,137 @@ void monitorStep(MonitorCtx &m) {
         r.exc
     );
 
-    if (len > 0) {
+    if (len <= 0 || len >= int(sizeof(out))) {
+      xQueueReceive(telemQueue, &r, 0);
 
-      Serial.write(
+      Serial.println("I,TELEM FORMAT FAIL");
 
-          reinterpret_cast<const uint8_t *>(out),
-
-          size_t(
-
-              len < int(sizeof(out))
-
-              ? len
-
-              : int(sizeof(out)) - 1
-          )
-      );
+      continue;
     }
+
+    // Hindari menunggu Serial TX buffer.
+    // Pengiriman dilanjutkan pada monitorStep berikutnya.
+
+    if (Serial.availableForWrite() < len)
+      break;
+
+    if (xQueueReceive(telemQueue, &r, 0) != pdTRUE)
+      break;
+
+    Serial.write(
+        reinterpret_cast<const uint8_t *>(out),
+        size_t(len)
+    );
   }
+}
+
+// ============================================================================
+// 25. MONITOR TASK CYCLE - CORE 0
+// ============================================================================
+
+void monitorStep(MonitorCtx &m) {
 
   // --------------------------------------------------------------------------
-  // UPDATE DATA
+  // PID SAVE REQUEST
   // --------------------------------------------------------------------------
+
+  Params pidRequest = {};
 
   if (xQueuePeek(
-          telemetry,
-          &m.d,
-          0
-      ) == pdTRUE) {
+          pidSaveQueue, &pidRequest, 0
+      ) == pdTRUE &&
+      beginIdleWrite(false, true)) {
 
-    m.gotData = true;
+    xQueueReceive(pidSaveQueue, &pidRequest, 0);
+
+    PidTuneResult result = {};
+
+    result.params = pidRequest;
+
+    result.ok =
+        paramsValid(pidRequest) &&
+        saveParams(pidRequest);
+
+    if (result.ok)
+      m.params = pidRequest;
+
+    xQueueOverwrite(
+        pidSaveResultQueue, &result
+    );
+
+    endIdleWrite();
+
+    Serial.println(
+        result.ok
+        ? "I,PID SAVED TO NVS"
+        : "I,PID SAVE FAIL - OLD PID KEPT"
+    );
+
+    if (result.ok)
+      printParams(m.params);
   }
+
+  // --------------------------------------------------------------------------
+  // CALIBRATION SAVE REQUEST
+  // --------------------------------------------------------------------------
+
+  AngleCal request = {};
+
+  if (xQueuePeek(
+          saveQueue, &request, 0
+      ) == pdTRUE &&
+      beginIdleWrite(true)) {
+
+    xQueueReceive(saveQueue, &request, 0);
+
+    StorageResult result = saveAngleCal(request);
+
+    xQueueOverwrite(saveResultQueue, &result);
+
+    endIdleWrite();
+
+    Serial.println(
+        result.ok
+        ? "I,NVS CAL SAVE OK"
+        : "I,NVS CAL SAVE FAIL"
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // CONTROLLER DATA
+  // --------------------------------------------------------------------------
+
+  if (xQueuePeek(telemetry, &m.d, 0) == pdTRUE)
+    m.gotData = true;
+
+  uint32_t ms = millis();
+
+  // --------------------------------------------------------------------------
+  // SERIAL INPUT AND OUTPUT
+  // --------------------------------------------------------------------------
+
+  readSerialCommands(m, ms);
+
+  drainTelemetry();
+
+  if (xQueuePeek(telemetry, &m.d, 0) == pdTRUE)
+    m.gotData = true;
 
   const Data &d = m.d;
 
   if (d.page != MENU) {
-
     m.lastMenu = -1;
 
   } else if (m.lastMenu != d.menu) {
-
     m.lastMenu = d.menu;
-
     m.menuSince = ms;
   }
 
   // --------------------------------------------------------------------------
-  // STATUS
+  // STATUS AND PERFORMANCE
   // --------------------------------------------------------------------------
 
   if (uint32_t(ms - m.lastStatus) >= STATUS_MS) {
-
     m.lastStatus = ms;
 
     printStatus(d);
@@ -2831,16 +2325,13 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (d.faultSeq != m.lastFaultSeq) {
-
     m.lastFaultSeq = d.faultSeq;
 
     Serial.printf(
-
         "E,%lu,%lu,%s,%u,%u,"
         "%.1f,%.1f,%.1f,%.0f,%.3f,%d,%.3f\n",
 
         (unsigned long)d.faultSeq,
-
         (unsigned long)d.faultAtMs,
 
         d.faultWhy ? d.faultWhy : "-",
@@ -2862,9 +2353,7 @@ void monitorStep(MonitorCtx &m) {
     if (d.faultWhy &&
         !strncmp(d.faultWhy, "TRACK", 5)) {
 
-      Serial.println(
-          "I,TIP: PERIKSA TRACK DAN SPAN"
-      );
+      Serial.println("I,TIP: PERIKSA TRACK DAN SPAN");
     }
   }
 
@@ -2873,13 +2362,10 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (d.swAttempts != m.lastAttempts) {
-
     m.lastAttempts = d.swAttempts;
 
     if (d.swAttempts) {
-
       Serial.printf(
-
           "I,SWING COBA LAGI #%u: %s "
           "(pos=%.1f%% sudut=%.1f)\n",
 
@@ -2888,7 +2374,6 @@ void monitorStep(MonitorCtx &m) {
           d.swRetryWhy ? d.swRetryWhy : "-",
 
           double(d.rPos),
-
           double(d.rTheta)
       );
     }
@@ -2899,17 +2384,13 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (d.tEndSeq != m.lastTEndSeq) {
-
     m.lastTEndSeq = d.tEndSeq;
 
     Serial.printf(
-
         "I,UJUNG %s: %s count=%d "
         "gerak=%d laju=%.0f\n",
 
-        d.tEndStep == T_LEFT
-        ? "KIRI"
-        : "KANAN",
+        d.tEndStep == T_LEFT ? "KIRI" : "KANAN",
 
         d.tEndWhy ? d.tEndWhy : "-",
 
@@ -2925,18 +2406,12 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (m.lastPage == BALANCING &&
-
       d.page != BALANCING &&
-
       d.page != SWINGING &&
-
       fabsf(d.trim) >= 0.3f) {
 
     Serial.printf(
-
-        "I,TRIM OTOMATIS=%+.2f deg "
-        "(TRIM lalu SAVE)\n",
-
+        "I,TRIM OTOMATIS=%+.2f deg (TRIM lalu SAVE)\n",
         double(d.trim)
     );
   }
@@ -2947,38 +2422,22 @@ void monitorStep(MonitorCtx &m) {
   // SAVE TRACK SPAN
   // --------------------------------------------------------------------------
 
-  if (
-
-      m.gotData &&
-
+  if (m.gotData &&
       uint32_t(ms - m.lastSpanTryMs) >= 1000 &&
-
-      (
-          d.savedSpan != m.nvsSpan ||
-          d.savedSign != m.nvsSign
-      ) &&
-
+      (d.savedSpan != m.nvsSpan ||
+       d.savedSign != m.nvsSign) &&
       !d.motorOn &&
-
-      (
-          d.page == MENU ||
-          d.page == LIVE ||
-          d.page == CONFIRM ||
-          d.page == TRACKM
-      )
-
-  ) {
+      (d.page == MENU ||
+       d.page == LIVE ||
+       d.page == CONFIRM ||
+       d.page == TRACKM)) {
 
     if (beginIdleWrite()) {
-
       Data latest = {};
 
       bool haveData =
-
           xQueuePeek(
-              telemetry,
-              &latest,
-              0
+              telemetry, &latest, 0
           ) == pdTRUE;
 
       m.lastSpanTryMs = ms;
@@ -2986,7 +2445,6 @@ void monitorStep(MonitorCtx &m) {
       bool ok = false;
 
       if (haveData) {
-
         ok = saveSpan(
             latest.savedSpan,
             latest.savedSign
@@ -2996,35 +2454,24 @@ void monitorStep(MonitorCtx &m) {
       endIdleWrite();
 
       if (ok) {
-
         m.nvsSpan = latest.savedSpan;
-
         m.nvsSign = latest.savedSign;
       }
 
       if (haveData) {
-
         if (latest.savedSpan > 0) {
-
           Serial.printf(
-
               ok
-
               ? "I,LEBAR TRACK DISIMPAN: %ld\n"
-
               : "I,GAGAL SIMPAN TRACK: %ld\n",
 
               long(latest.savedSpan)
           );
 
         } else {
-
           Serial.println(
-
               ok
-
               ? "I,SPAN DIHAPUS DARI NVS"
-
               : "I,GAGAL HAPUS SPAN"
           );
         }
@@ -3037,13 +2484,11 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (d.calFailSeq != m.lastCalFailSeq) {
-
     m.lastCalFailSeq = d.calFailSeq;
 
     const AngleCal &a = d.draft;
 
     Serial.printf(
-
         "I,CAL DITOLAK (langkah %u): %s "
         "| ADC=%d | 0=%ld +30=%ld -30=%ld "
         "+60=%ld -60=%ld\n",
@@ -3063,25 +2508,18 @@ void monitorStep(MonitorCtx &m) {
   }
 
   if (m.lastStep != d.step ||
-
       m.lastGeneration != d.active.generation) {
 
     m.lastStep = d.step;
-
     m.lastGeneration = d.active.generation;
 
     const AngleCal &a =
-
         d.page == CAL_ANGLE ||
-
         d.page == SAVING
-
         ? d.draft
-
         : d.active;
 
     Serial.printf(
-
         "C,%u,%ld,%ld,%ld,%ld,"
         "%ld,%ld,%ld,%ld,%lu\n",
 
@@ -3105,17 +2543,13 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   if (m.lastTrackOK != d.trackOK) {
-
     m.lastTrackOK = d.trackOK;
 
     if (d.trackOK) {
-
       Serial.printf(
-
           "T,%d,%d,%.0f,%d,%.4f\n",
 
           d.trackLeft,
-
           d.trackRight,
 
           double(d.span),
@@ -3123,17 +2557,13 @@ void monitorStep(MonitorCtx &m) {
           d.trackSign,
 
           double(
-
               d.span > 0
-
               ? TRACK_MM / d.span
-
               : 0.0f
           )
       );
 
       if (d.spanUsed) {
-
         if (d.menu == MODE_BAL ||
             d.menu == MODE_SWING) {
 
@@ -3142,7 +2572,6 @@ void monitorStep(MonitorCtx &m) {
           );
 
         } else {
-
           Serial.println(
               "I,TRACK MENGGUNAKAN SPAN NVS"
           );
@@ -3156,15 +2585,11 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   uint32_t oledPeriod =
-
       d.page == MENU
-
       ? OLED_MENU_MS
-
       : OLED_LIVE_MS;
 
   if (uint32_t(ms - m.lastOLED) >= oledPeriod) {
-
     m.lastOLED = ms;
 
     drawDisplay(
@@ -3175,20 +2600,34 @@ void monitorStep(MonitorCtx &m) {
     );
   }
 
-  // Delay hanya pada Core 0.
-  // Tidak memengaruhi periode kontrol GPTimer
-  // secara langsung.
+  // --------------------------------------------------------------------------
+  // SECOND TELEMETRY DRAIN
+  // --------------------------------------------------------------------------
+  //
+  // Pengosongan tambahan setelah operasi OLED.
+  // Mengurangi penumpukan data selama update I2C.
+  // --------------------------------------------------------------------------
 
-  vTaskDelay(pdMS_TO_TICKS(10));
+  drainTelemetry();
+
+  // --------------------------------------------------------------------------
+  // MONITOR TASK DELAY
+  // --------------------------------------------------------------------------
+  //
+  // Sebelumnya 10 ms.
+  // Sekarang 2 ms untuk target telemetri 500 Hz.
+  //
+  // Tidak menentukan periode PID.
+  // --------------------------------------------------------------------------
+
+  vTaskDelay(pdMS_TO_TICKS(2));
 }
 
-
 // ============================================================================
-// 24. MONITOR TASK ENTRY - CORE 0
+// 26. MONITOR TASK ENTRY - CORE 0
 // ============================================================================
 
 void monitorTask(void *) {
-
   static MonitorCtx m;
 
   monitorInit(m);
