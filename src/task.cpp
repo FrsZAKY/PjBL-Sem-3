@@ -18,7 +18,7 @@
 #include <stdio.h>
 
 // ============================================================================
-// IP570 V9 HARDWARE OPTIMIZED
+// IP570 V9 HARDWARE OPTIMIZED + STARTUP LOADING SCREEN
 //
 // Core 1 : GPTimer, ADC DMA, PCNT, PID, PWM
 // Core 0 : OLED, Serial, NVS, Parameter Management
@@ -64,13 +64,13 @@ static volatile uint32_t timerSequence = 0;
 
 static volatile uint32_t timerTimestampUs = 0;
 
-// Hanya dibaca dan ditulis ketika flashLock dipegang.
+// Hanya diakses ketika flashLock dipegang.
+
 static uint32_t flashEpoch = 0;
 
 struct TimerSnapshot {
 
   uint32_t sequence;
-
   uint32_t timestampUs;
 };
 
@@ -92,6 +92,8 @@ static bool IRAM_ATTR onControlAlarm(
       uint32_t(esp_timer_get_time());
 
   portENTER_CRITICAL_ISR(&timerMux);
+
+  // FIX: hindari warning volatile increment C++20.
 
   timerSequence = timerSequence + 1u;
 
@@ -116,7 +118,6 @@ static TimerSnapshot getTimerSnapshot() {
   portENTER_CRITICAL(&timerMux);
 
   result.sequence = timerSequence;
-
   result.timestampUs = timerTimestampUs;
 
   portEXIT_CRITICAL(&timerMux);
@@ -262,7 +263,8 @@ bool startControlTimer() {
 
   if (
       gptimer_set_raw_count(
-          controlTimer, 0
+          controlTimer,
+          0
       ) != ESP_OK
   ) {
 
@@ -554,12 +556,19 @@ void controlInit(ControlCtx &x) {
 
   x.c = &controller;
 
+  // Motor OFF selama startup.
+
   motorCoast();
 
   BootInfo boot = {};
 
-  // Tunggu kalibrasi dan parameter
-  // dibaca dari NVS oleh Core 0.
+  // Core 1 menunggu sampai:
+  // 1. Core 0 membaca seluruh data NVS.
+  // 2. OLED selesai diinisialisasi.
+  // 3. Loading screen Kelompok C1 selesai.
+  //
+  // Selama menunggu bootQueue,
+  // ADC DMA dan GPTimer belum berjalan.
 
   xQueueReceive(
       bootQueue,
@@ -645,14 +654,15 @@ static void handleTimerTimeout(
 
   resetTimingStability(x);
 
-  // Jika trigger timer hilang,
-  // jangan mempertahankan PWM terakhir.
+  // Jangan mempertahankan PWM terakhir
+  // apabila trigger timer hilang.
 
   motorCoast();
 
   if (
       xSemaphoreTake(
-          flashLock, 0
+          flashLock,
+          0
       ) != pdTRUE
   ) {
 
@@ -671,9 +681,6 @@ static void handleTimerTimeout(
         true
     );
   }
-
-  // Motor harus tetap disabled
-  // sampai ada START baru.
 
   c.brakeUntil = 0;
 
@@ -767,8 +774,8 @@ void controlStep(ControlCtx &x) {
       trigger.sequence -
       x.lastTimerSequence;
 
-  // Binary semaphore tidak digunakan
-  // untuk catch-up PID berturut-turut.
+  // Jangan melakukan catch-up PID
+  // berturut-turut.
 
   if (elapsedTicks == 0)
     return;
@@ -810,12 +817,10 @@ void controlStep(ControlCtx &x) {
 
   if (
       xSemaphoreTake(
-          flashLock, 0
+          flashLock,
+          0
       ) != pdTRUE
   ) {
-
-    // Flash hanya boleh ditulis
-    // ketika motor sudah OFF.
 
     resetTimingStability(x);
 
@@ -883,7 +888,8 @@ void controlStep(ControlCtx &x) {
 
   bool serialStop =
       ulTaskNotifyTake(
-          pdTRUE, 0
+          pdTRUE,
+          0
       ) > 0;
 
   if (
@@ -1081,8 +1087,7 @@ void controlStep(ControlCtx &x) {
       ++x.adcStaleCycles;
   }
 
-  // Reset driver hanya dalam keadaan
-  // motor OFF, bukan saat PID aktif.
+  // Reset ADC hanya ketika motor OFF.
 
   if (
       (
@@ -1331,8 +1336,7 @@ void controlStep(ControlCtx &x) {
     xQueueReset(commands);
   }
 
-  // START boleh memilih menu.
-  // Tetapi START yang menyebabkan gerakan
+  // START yang menyebabkan gerakan
   // harus menunggu timing stabil.
 
   const char *startBlocked = nullptr;
@@ -1362,8 +1366,8 @@ void controlStep(ControlCtx &x) {
     }
   }
 
-  // Jangan merekam kalibrasi dari ADC
-  // yang belum tersedia atau kedaluwarsa.
+  // Jangan merekam data kalibrasi
+  // dari ADC yang tidak valid.
 
   if (
       cmd == 'A' &&
@@ -1390,9 +1394,6 @@ void controlStep(ControlCtx &x) {
 
     c.d.ready = false;
   }
-
-  // Proteksi tambahan jika controller
-  // baru saja memasuki halaman gerak.
 
   if (c.motionPage()) {
 
@@ -1501,7 +1502,8 @@ void controlStep(ControlCtx &x) {
       digitalRead(BTN_STOP) == LOW ||
 
       ulTaskNotifyTake(
-          pdTRUE, 0
+          pdTRUE,
+          0
       ) > 0;
 
   if (
@@ -1578,11 +1580,9 @@ void controlStep(ControlCtx &x) {
   } else {
 
     // Minimum PWM dan proteksi arah
-    // ditangani di controller.cpp.
+    // ditangani controller.cpp.
 
-    if (
-        !motorDrive(x.pwmCommand)
-    ) {
+    if (!motorDrive(x.pwmCommand)) {
 
       c.fail("PWM OUTPUT FAIL");
 
@@ -1700,7 +1700,8 @@ void controlStep(ControlCtx &x) {
             s.timingOK &&
             !deadlineMissed &&
             !lateAfterOutput
-            ? F_TIME : 0
+            ? F_TIME
+            : 0
         ) |
 
         (c.d.calibrated ? F_CAL : 0) |
@@ -1764,7 +1765,7 @@ void controlStep(ControlCtx &x) {
   if (x.execUs > x.execMaxUs)
     x.execMaxUs = x.execUs;
 
-  // Cek juga overhead telemetri.
+  // Cek overhead telemetri.
 
   if (
       !deadlineMissed &&
@@ -1805,7 +1806,6 @@ void controlStep(ControlCtx &x) {
 
   xSemaphoreGive(flashLock);
 
-  // Tidak menggunakan xTaskDelayUntil().
   // Siklus berikutnya menunggu GPTimer.
 }
 
@@ -1907,11 +1907,8 @@ void sendCommand(char c) {
 // ============================================================================
 
 static bool beginIdleWrite(
-
     bool calibration = false,
-
     bool pid = false
-
 ) {
 
   if (
@@ -1938,9 +1935,11 @@ static bool beginIdleWrite(
 
       (
           pid
+
           ? d.page == PID_SAVING
 
           : calibration
+
             ? d.page == SAVING
 
             : (
@@ -1959,9 +1958,8 @@ static bool beginIdleWrite(
 
 static void endIdleWrite() {
 
-  // Menandai bahwa ada operasi flash.
-  // Core 1 akan reset ADC DMA setelah
-  // flashLock dilepas.
+  // Core 1 akan reset buffer ADC
+  // setelah operasi flash selesai.
 
   ++flashEpoch;
 
@@ -1973,13 +1971,9 @@ static void endIdleWrite() {
 // ============================================================================
 
 static bool publishParams(
-
     MonitorCtx &m,
-
     const Params &np,
-
     bool requireIdle = false
-
 ) {
 
   if (!paramsValid(np))
@@ -2214,11 +2208,7 @@ void handleLine(
       return;
     }
 
-    if (
-        !publishParams(
-            m, np, true
-        )
-    ) {
+    if (!publishParams(m, np, true)) {
 
       Serial.println(
           "I,PARAM BUSY / PID TUNING"
@@ -2539,13 +2529,7 @@ void handleLine(
       return;
     }
 
-    if (
-        !publishParams(
-            m,
-            np,
-            zoff
-        )
-    ) {
+    if (!publishParams(m, np, zoff)) {
 
       Serial.println(
           "I,PARAM BUSY / PID TUNING"
@@ -2664,7 +2648,7 @@ static void printPerformance(
       (unsigned long)ESP.getFreeHeap()
   );
 
-  // Hardware diagnostics tambahan.
+  // Hardware timer diagnostics.
 
   Serial.printf(
 
@@ -2690,6 +2674,8 @@ static void printPerformance(
       (unsigned long)d.timerTimeouts
   );
 
+  // ADC diagnostics.
+
   Serial.printf(
 
       "I,ADC valid=%d fresh=%d "
@@ -2708,6 +2694,8 @@ static void printPerformance(
 
       (unsigned long)d.adcReadErrors
   );
+
+  // PWM diagnostics.
 
   Serial.printf(
 
@@ -2728,6 +2716,8 @@ static void printPerformance(
 
 // ============================================================================
 // 19. MONITOR INITIALIZATION - CORE 0
+//
+// REVISI STARTUP LOADING SCREEN
 // ============================================================================
 
 void monitorInit(MonitorCtx &m) {
@@ -2749,6 +2739,10 @@ void monitorInit(MonitorCtx &m) {
     }
   }
 
+  // --------------------------------------------------------------------------
+  // STEP 1: LOAD NVS
+  // --------------------------------------------------------------------------
+
   BootInfo boot = {};
 
   bool migrated = false;
@@ -2769,9 +2763,7 @@ void monitorInit(MonitorCtx &m) {
 
   bool spanOK =
       loadSpan(
-
           boot.span,
-
           boot.spanSign
       );
 
@@ -2787,17 +2779,73 @@ void monitorInit(MonitorCtx &m) {
 
   m.d.reason = "INIT";
 
-  // Kirim boot data setelah semua
-  // pembacaan NVS selesai.
+  // --------------------------------------------------------------------------
+  // STEP 2: OLED INITIALIZATION
+  // --------------------------------------------------------------------------
+
+  Wire.begin(
+      SDA_PIN,
+      SCL_PIN
+  );
+
+  oled.setI2CAddress(
+      0x3C << 1
+  );
+
+  oled.setBusClock(
+      400000
+  );
+
+  oled.begin();
+
+  oled.setPowerSave(0);
+
+  oled.clearBuffer();
+
+  oled.sendBuffer();
+
+  // --------------------------------------------------------------------------
+  // STEP 3: STARTUP LOADING SCREEN
+  // --------------------------------------------------------------------------
+  //
+  // Menampilkan:
+  // - Logo ITS
+  // - Logo DTEO
+  // - Tulisan Kelompok C1
+  // - Animasi progress bar
+  //
+  // Core 1 masih menunggu bootQueue.
+  // Motor OFF, ADC DMA dan GPTimer
+  // belum dijalankan.
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+      "I,SPLASH SCREEN START"
+  );
+
+  showSplashScreen();
+
+  Serial.println(
+      "I,SPLASH SCREEN COMPLETE"
+  );
+
+  // --------------------------------------------------------------------------
+  // STEP 4: SEND BOOT DATA TO CORE 1
+  // --------------------------------------------------------------------------
+  //
+  // Controller baru mulai setelah
+  // loading screen selesai.
+  // --------------------------------------------------------------------------
 
   xQueueSend(
-
       bootQueue,
-
       &boot,
-
       portMAX_DELAY
   );
+
+  // --------------------------------------------------------------------------
+  // STEP 5: NVS DIAGNOSTICS
+  // --------------------------------------------------------------------------
 
   Serial.println(
 
@@ -2841,20 +2889,9 @@ void monitorInit(MonitorCtx &m) {
     );
   }
 
-  Wire.begin(
-      SDA_PIN,
-      SCL_PIN
-  );
-
-  oled.setI2CAddress(
-      0x3C << 1
-  );
-
-  oled.setBusClock(
-      400000
-  );
-
-  oled.begin();
+  // --------------------------------------------------------------------------
+  // STEP 6: SERIAL INTERFACE
+  // --------------------------------------------------------------------------
 
   printHelp();
 
@@ -2876,13 +2913,9 @@ void monitorStep(MonitorCtx &m) {
   if (
 
       xQueuePeek(
-
           pidSaveQueue,
-
           &pidRequest,
-
           0
-
       ) == pdTRUE &&
 
       beginIdleWrite(false, true)
@@ -2890,11 +2923,8 @@ void monitorStep(MonitorCtx &m) {
   ) {
 
     xQueueReceive(
-
         pidSaveQueue,
-
         &pidRequest,
-
         0
     );
 
@@ -2912,9 +2942,7 @@ void monitorStep(MonitorCtx &m) {
       m.params = pidRequest;
 
     xQueueOverwrite(
-
         pidSaveResultQueue,
-
         &result
     );
 
@@ -2942,13 +2970,9 @@ void monitorStep(MonitorCtx &m) {
   if (
 
       xQueuePeek(
-
           saveQueue,
-
           &request,
-
           0
-
       ) == pdTRUE &&
 
       beginIdleWrite(true)
@@ -2956,11 +2980,8 @@ void monitorStep(MonitorCtx &m) {
   ) {
 
     xQueueReceive(
-
         saveQueue,
-
         &request,
-
         0
     );
 
@@ -2968,9 +2989,7 @@ void monitorStep(MonitorCtx &m) {
         saveAngleCal(request);
 
     xQueueOverwrite(
-
         saveResultQueue,
-
         &result
     );
 
@@ -2993,13 +3012,9 @@ void monitorStep(MonitorCtx &m) {
   if (
 
       xQueuePeek(
-
           telemetry,
-
           &m.d,
-
           0
-
       ) == pdTRUE
 
   ) {
@@ -3050,7 +3065,7 @@ void monitorStep(MonitorCtx &m) {
     }
   }
 
-  // Serial monitor tanpa newline.
+  // Serial Monitor tanpa newline.
 
   if (
 
@@ -3167,13 +3182,9 @@ void monitorStep(MonitorCtx &m) {
   if (
 
       xQueuePeek(
-
           telemetry,
-
           &m.d,
-
           0
-
       ) == pdTRUE
 
   ) {
@@ -3419,13 +3430,9 @@ void monitorStep(MonitorCtx &m) {
       bool haveData =
 
           xQueuePeek(
-
               telemetry,
-
               &latest,
-
               0
-
           ) == pdTRUE;
 
       m.lastSpanTryMs = ms;
@@ -3435,9 +3442,7 @@ void monitorStep(MonitorCtx &m) {
       if (haveData) {
 
         ok = saveSpan(
-
             latest.savedSpan,
-
             latest.savedSign
         );
       }
@@ -3672,8 +3677,8 @@ void monitorStep(MonitorCtx &m) {
     );
   }
 
-  // Delay hanya untuk monitoring Core 0.
-  // Tidak memengaruhi scheduler GPTimer.
+  // Delay hanya pada Core 0.
+  // Tidak menentukan periode PID.
 
   vTaskDelay(
       pdMS_TO_TICKS(10)

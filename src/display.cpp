@@ -9,7 +9,6 @@
 // ============================================================================
 // IP570 V9 HARDWARE OPTIMIZED
 // OLED SH1106 128x64
-//
 // Core 0 - Display and Monitoring
 // ============================================================================
 
@@ -19,26 +18,100 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(
 );
 
 // ============================================================================
-// 01. DISPLAY HELPERS
+// 01. SPLASH SCREEN CONFIGURATION
 // ============================================================================
 
-static void drawHeader(
-    const char *title
-) {
+static constexpr int LOGO_WIDTH = 42;
+static constexpr int LOGO_HEIGHT = 42;
+
+static constexpr uint32_t SPLASH_DURATION_MS = 3000;
+static constexpr uint32_t SPLASH_FRAME_MS = 100;
+
+// ============================================================================
+// 02. LOGO ITS - 42x42 PIXELS
+// ============================================================================
+
+static const uint8_t logoITS[] U8X8_PROGMEM = {
+  0x00,0x00,0xff,0x03,0x00,0x00,0x00,0x80,0x31,0x02,0x00,0x00,
+  0x00,0x80,0x49,0x02,0x00,0x00,0x00,0xc2,0x48,0x0e,0x01,0x00,
+  0x00,0x7f,0x78,0xf8,0x03,0x00,0xc0,0x08,0x78,0x40,0x0c,0x00,
+  0x60,0x80,0xff,0x07,0x18,0x00,0x20,0xe0,0x78,0x1c,0x10,0x00,
+  0x10,0x30,0x78,0x30,0x20,0x00,0x08,0x08,0x78,0x40,0x60,0x00,
+  0x18,0x06,0x78,0x80,0x60,0x00,0x30,0x02,0x78,0x00,0x31,0x00,
+  0x10,0x01,0x78,0x00,0x22,0x00,0x90,0x01,0x78,0x00,0x26,0x00,
+  0x88,0x00,0x78,0x00,0x44,0x00,0xc8,0x00,0xfc,0x00,0x4c,0x00,
+  0x4f,0xc0,0xfc,0x0c,0xc8,0x03,0x41,0xc0,0xcf,0x0f,0x08,0x02,
+  0x41,0x7c,0x86,0x7d,0x08,0x02,0x61,0xe8,0x84,0x5c,0x08,0x02,
+  0x61,0xc8,0x02,0x6d,0x18,0x02,0x61,0x50,0x02,0x29,0x18,0x02,
+  0x61,0x50,0x03,0x29,0x08,0x02,0x41,0x58,0x01,0x6a,0x08,0x02,
+  0x47,0x48,0x01,0x4a,0x88,0x03,0x4c,0x48,0x01,0x4a,0xc8,0x00,
+  0xc8,0x48,0x01,0x4b,0x4c,0x00,0x88,0x50,0x02,0x29,0x64,0x00,
+  0x90,0x91,0x02,0x25,0x26,0x00,0x10,0x61,0x87,0x1b,0x22,0x00,
+  0x10,0xc2,0xcf,0x0f,0x21,0x00,0x08,0x04,0xfe,0x81,0x40,0x00,
+  0x08,0x08,0xfd,0x42,0x40,0x00,0x10,0xf0,0xb6,0x3d,0x20,0x00,
+  0x20,0x20,0x32,0x19,0x10,0x00,0x40,0xc0,0xff,0x0f,0x08,0x00,
+  0x80,0x8c,0xff,0xe7,0x04,0x00,0x00,0x37,0x30,0xb8,0x03,0x00,
+  0x00,0xc2,0x30,0x0c,0x01,0x00,0x00,0x80,0x30,0x06,0x00,0x00,
+  0x00,0x80,0x31,0x06,0x00,0x00,0x00,0x00,0xff,0x03,0x00,0x00
+};
+
+// ============================================================================
+// 03. LOGO DTEO - 42x42 PIXELS
+// ============================================================================
+
+static const uint8_t logoDTEO[] U8X8_PROGMEM = {
+  0x00,0x00,0xff,0x03,0x00,0x00,0x00,0x00,0x01,0x02,0x00,0x00,
+  0x00,0x00,0x01,0x06,0x00,0x00,0x00,0xc6,0x00,0x9c,0x03,0x00,
+  0x00,0x39,0x00,0x70,0x06,0x00,0x80,0x00,0x30,0x00,0x0c,0x00,
+  0x40,0x00,0xff,0x07,0x18,0x00,0x20,0xc0,0xa1,0x1c,0x30,0x00,
+  0x30,0xf0,0x90,0x30,0x20,0x00,0x18,0x78,0x60,0x40,0x40,0x00,
+  0x18,0xf4,0x02,0x98,0x60,0x00,0x30,0xfe,0x0f,0xcc,0x21,0x00,
+  0x30,0xfb,0x09,0x04,0x22,0x00,0x10,0xfb,0x0e,0x01,0x26,0x00,
+  0x90,0xd9,0x80,0x0f,0x44,0x00,0x8e,0xdc,0x00,0x2d,0xc4,0x01,
+  0x83,0xdc,0x07,0x79,0x8e,0x03,0xc1,0xfc,0x07,0xe9,0x09,0x02,
+  0x41,0xfc,0x07,0xe9,0x08,0x02,0x41,0xfe,0xff,0xff,0x0f,0x02,
+  0x41,0xce,0xfd,0xff,0x0f,0x02,0x41,0x8e,0xc1,0x1a,0x09,0x02,
+  0x41,0x0e,0x00,0x1a,0x09,0x02,0xc1,0xc7,0x00,0x1b,0x09,0x02,
+  0xc1,0xff,0x00,0x1a,0x09,0x02,0x8e,0x9f,0x41,0x01,0xcd,0x03,
+  0x88,0x3f,0xc0,0x89,0x45,0x00,0x10,0xdf,0x3f,0x1d,0x67,0x00,
+  0x10,0xe7,0x3f,0x1d,0x23,0x00,0x10,0x22,0xa0,0x01,0x23,0x00,
+  0x18,0x06,0x00,0x81,0x41,0x00,0x08,0x0c,0x00,0xc0,0x40,0x00,
+  0x18,0x18,0x00,0x60,0x40,0x00,0x10,0x60,0x00,0x38,0x20,0x00,
+  0x20,0xc0,0x03,0x0f,0x10,0x00,0xc0,0x00,0xfe,0x03,0x08,0x00,
+  0x80,0x19,0x00,0x60,0x04,0x00,0x00,0x67,0x00,0xb8,0x03,0x00,
+  0x00,0x80,0x01,0x0c,0x00,0x00,0x00,0x00,0x01,0x02,0x00,0x00,
+  0x00,0x00,0x01,0x02,0x00,0x00,0x00,0x00,0xff,0x03,0x00,0x00
+};
+
+// Validasi ukuran bitmap agar tidak terjadi
+// pembacaan di luar batas array.
+
+static_assert(
+    sizeof(logoITS) ==
+    ((LOGO_WIDTH + 7) / 8) * LOGO_HEIGHT,
+    "ITS bitmap size invalid"
+);
+
+static_assert(
+    sizeof(logoDTEO) ==
+    ((LOGO_WIDTH + 7) / 8) * LOGO_HEIGHT,
+    "DTEO bitmap size invalid"
+);
+
+// ============================================================================
+// 04. DISPLAY HELPERS
+// ============================================================================
+
+static void drawHeader(const char *title) {
 
   oled.setFont(u8g2_font_5x7_tf);
-
   oled.drawStr(0, 8, title);
-
   oled.drawHLine(0, 11, 128);
 }
 
-static void drawFooter(
-    const char *message
-) {
+static void drawFooter(const char *message) {
 
   oled.drawHLine(0, 55, 128);
-
   oled.drawStr(0, 63, message);
 }
 
@@ -67,29 +140,116 @@ static void drawProgress(
   );
 
   int fill = int(
-
-      (width - 2) *
-
-      progress / 100.0f
+      (width - 2) * progress / 100.0f
   );
 
   if (fill > 0) {
 
     oled.drawBox(
-
         x + 1,
-
         y + 1,
-
         fill,
-
         height - 2
     );
   }
 }
 
 // ============================================================================
-// 02. HARDWARE STATUS
+// 05. STARTUP SPLASH SCREEN
+// ============================================================================
+
+void showSplashScreen() {
+
+  const char *title = "Kelompok C1";
+
+  const int logoITS_X = 15;
+  const int logoDTEO_X = 71;
+
+  const uint32_t startMs = millis();
+
+  while (true) {
+
+    uint32_t elapsed =
+        millis() - startMs;
+
+    float progress = fclamp(
+
+        100.0f *
+        float(elapsed) /
+        float(SPLASH_DURATION_MS),
+
+        0.0f,
+        100.0f
+    );
+
+    oled.clearBuffer();
+    oled.setDrawColor(1);
+
+    // Logo ITS di sebelah kiri.
+
+    oled.drawXBMP(
+        logoITS_X,
+        0,
+        LOGO_WIDTH,
+        LOGO_HEIGHT,
+        logoITS
+    );
+
+    // Logo DTEO di sebelah kanan.
+
+    oled.drawXBMP(
+        logoDTEO_X,
+        0,
+        LOGO_WIDTH,
+        LOGO_HEIGHT,
+        logoDTEO
+    );
+
+    // Judul Kelompok C1 di tengah.
+
+    oled.setFont(u8g2_font_9x15B_tf);
+
+    int titleWidth =
+        oled.getStrWidth(title);
+
+    int titleX =
+        (128 - titleWidth) / 2;
+
+    oled.drawStr(
+        titleX,
+        53,
+        title
+    );
+
+    // Loading progress bar.
+
+    drawProgress(
+        16,
+        57,
+        96,
+        5,
+        progress
+    );
+
+    oled.sendBuffer();
+
+    if (elapsed >= SPLASH_DURATION_MS)
+      break;
+
+    // Delay hanya di task monitoring,
+    // bukan task kontrol PID.
+
+    vTaskDelay(
+        pdMS_TO_TICKS(SPLASH_FRAME_MS)
+    );
+  }
+
+  oled.setDrawColor(1);
+  oled.setFont(u8g2_font_5x7_tf);
+}
+
+// ============================================================================
+// 06. HARDWARE STATUS
 // ============================================================================
 
 static const char *hardwareStatus(
@@ -128,7 +288,7 @@ static const char *motorStatus(
 }
 
 // ============================================================================
-// 03. MAIN MENU
+// 07. MAIN MENU
 // ============================================================================
 
 void drawMenu(
@@ -140,42 +300,26 @@ void drawMenu(
   static const char *names[] = {
 
     "CAL SUDUT",
-
     "BALANCE",
-
     "SWING UP",
-
     "UKUR TRACK",
-
     "TRACK MANUAL",
-
     "PID TUNING"
   };
 
   int m =
-
       d.menu < MODE_COUNT
-
       ? d.menu
-
       : MODE_BAL;
 
   char b[64];
 
-  oled.setFont(
-      u8g2_font_5x7_tf
-  );
-
-  // --------------------------------------------------------------------------
-  // MENU HEADER
-  // --------------------------------------------------------------------------
+  oled.setFont(u8g2_font_5x7_tf);
 
   const char *trackLabel =
 
       d.trackOK
-
       ? "TRK"
-
       : (
           d.savedSpan >= MIN_TRACK_COUNTS
           ? "SPN"
@@ -185,13 +329,11 @@ void drawMenu(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "MODE %d/%d %s %s %s",
 
       m + 1,
-
       int(MODE_COUNT),
 
       d.calibrated
@@ -209,175 +351,93 @@ void drawMenu(
 
   drawHeader(b);
 
-  // --------------------------------------------------------------------------
-  // MENU TITLE ANIMATION
-  // --------------------------------------------------------------------------
+  // Menu title animation.
 
   int slide =
 
       age < 240
-
-      ? int(
-          (240 - age) * 4 / 240
-        )
-
+      ? int((240 - age) * 4 / 240)
       : 0;
 
-  oled.setFont(
-      u8g2_font_9x15B_tf
-  );
+  oled.setFont(u8g2_font_9x15B_tf);
 
   int titleX =
-
-      (
-          128 -
-          oled.getStrWidth(names[m])
-      ) / 2;
+      (128 - oled.getStrWidth(names[m])) / 2;
 
   oled.drawStr(
-
       titleX,
-
       29 + slide,
-
       names[m]
   );
 
-  oled.setFont(
-      u8g2_font_5x7_tf
-  );
+  oled.setFont(u8g2_font_5x7_tf);
 
-  // --------------------------------------------------------------------------
-  // CALIBRATION ICON
-  // --------------------------------------------------------------------------
+  // Calibration icon.
 
   if (m == MODE_CAL) {
 
-    int r =
+    int r = 2 + int((now / 100) % 4);
 
-        2 +
-
-        int((now / 100) % 4);
-
-    oled.drawCircle(
-        114, 40, r
-    );
-
-    oled.drawHLine(
-        106, 40, 17
-    );
-
-    oled.drawVLine(
-        114, 32, 17
-    );
+    oled.drawCircle(114, 40, r);
+    oled.drawHLine(106, 40, 17);
+    oled.drawVLine(114, 32, 17);
   }
 
-  // --------------------------------------------------------------------------
-  // TRACK ICON
-  // --------------------------------------------------------------------------
+  // Track icon.
 
   else if (
-
       m == MODE_TRACK ||
-
       m == MODE_TRACKM
-
   ) {
 
     int x =
+        100 + int((now / 60) % 24);
 
-        100 +
-
-        int(
-            (now / 60) % 24
-        );
-
-    oled.drawHLine(
-        98, 46, 28
-    );
-
-    oled.drawVLine(
-        98, 40, 7
-    );
-
-    oled.drawVLine(
-        125, 40, 7
-    );
+    oled.drawHLine(98, 46, 28);
+    oled.drawVLine(98, 40, 7);
+    oled.drawVLine(125, 40, 7);
 
     oled.drawFrame(
-
         x - 2,
-
         42,
-
         5,
-
         4
     );
   }
 
-  // --------------------------------------------------------------------------
-  // PID TUNING ICON
-  // --------------------------------------------------------------------------
+  // PID tuning icon.
 
   else if (m == MODE_PID) {
 
-    oled.drawHLine(
-        101, 35, 24
-    );
-
-    oled.drawHLine(
-        101, 41, 24
-    );
-
-    oled.drawHLine(
-        101, 47, 24
-    );
+    oled.drawHLine(101, 35, 24);
+    oled.drawHLine(101, 41, 24);
+    oled.drawHLine(101, 47, 24);
 
     int kpX =
+        104 + int((now / 150) % 15);
 
-        104 +
-
-        int(
-            (now / 150) % 15
-        );
-
-    oled.drawBox(
-        kpX, 33, 4, 5
-    );
-
-    oled.drawBox(
-        110, 39, 4, 5
-    );
-
-    oled.drawBox(
-        119, 45, 4, 5
-    );
+    oled.drawBox(kpX, 33, 4, 5);
+    oled.drawBox(110, 39, 4, 5);
+    oled.drawBox(119, 45, 4, 5);
   }
 
-  // --------------------------------------------------------------------------
-  // BALANCE / SWING ICON
-  // --------------------------------------------------------------------------
+  // Balance / Swing icon.
 
   else {
 
     float a =
 
         sinf(
-            float(now % 2400)
-            * 0.002618f
+            float(now % 2400) * 0.002618f
         ) *
 
         (
             m == MODE_BAL
-
             ? 0.28f
-
             : 2.6f
         );
 
     int x = 114;
-
     int y = 46;
 
     oled.drawFrame(
@@ -388,115 +448,62 @@ void drawMenu(
     );
 
     int tx =
-
-        x +
-
-        int(
-            roundf(
-                12 * sinf(a)
-            )
-        );
+        x + int(roundf(12 * sinf(a)));
 
     int ty =
+        y - int(roundf(12 * cosf(a)));
 
-        y -
-
-        int(
-            roundf(
-                12 * cosf(a)
-            )
-        );
-
-    oled.drawLine(
-        x, y, tx, ty
-    );
-
-    oled.drawDisc(
-        tx, ty, 2
-    );
+    oled.drawLine(x, y, tx, ty);
+    oled.drawDisc(tx, ty, 2);
   }
-
-  // --------------------------------------------------------------------------
-  // MENU STATUS
-  // --------------------------------------------------------------------------
 
   const char *message =
 
       d.status
-
       ? d.status
-
       : "SELECT MODE";
 
   snprintf(
-
       b,
-
       sizeof(b),
-
       "%.19s",
-
       message
   );
 
-  oled.drawStr(
-      0, 41, b
-  );
+  oled.drawStr(0, 41, b);
 
-  // --------------------------------------------------------------------------
-  // SIX MENU INDICATORS
-  // --------------------------------------------------------------------------
+  // Menu indicators.
 
   int dotWidth = 9;
-
   int dotSpacing = 12;
 
   int startX =
 
       (
           128 -
-
-          (
-              MODE_COUNT *
-              dotSpacing - 3
-          )
+          (MODE_COUNT * dotSpacing - 3)
       ) / 2;
 
-  for (
-      int i = 0;
-      i < MODE_COUNT;
-      ++i
-  ) {
+  for (int i = 0; i < MODE_COUNT; ++i) {
 
     int dotX =
-
-        startX +
-
-        i * dotSpacing;
+        startX + i * dotSpacing;
 
     if (i == m) {
 
       oled.drawBox(
-
           dotX,
-
           49,
-
           dotWidth,
-
           3
       );
 
     } else {
 
       oled.drawFrame(
-
           dotX,
-
           49,
-
           dotWidth,
-
           3
       );
     }
@@ -508,7 +515,7 @@ void drawMenu(
 }
 
 // ============================================================================
-// 04. ANGLE CALIBRATION DISPLAY
+// 08. ANGLE CALIBRATION DISPLAY
 // ============================================================================
 
 static void drawCalibration(
@@ -518,21 +525,13 @@ static void drawCalibration(
   static const char *targets[] = {
 
     "",
-
     "0 deg / TEGAK",
-
     "+30 deg / KANAN",
-
     "-30 deg / KIRI",
-
     "+60 deg / KANAN",
-
     "-60 deg / KIRI",
-
     "-90 deg / KIRI",
-
     "+90 deg / KANAN",
-
     "180 deg / BAWAH"
   };
 
@@ -541,52 +540,38 @@ static void drawCalibration(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "CAL SUDUT %u/%d MOTOR OFF",
 
       unsigned(d.step),
-
       CAL_STEPS
   );
 
   drawHeader(b);
 
   if (
-
       d.step >= 1 &&
-
       d.step <= CAL_STEPS
-
   ) {
 
     oled.drawStr(
-
         0,
-
         22,
-
         targets[d.step]
     );
   }
-
-  // ADC DMA belum valid.
 
   if (!d.adcDataOK) {
 
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%s",
 
         d.adcOverflow
-
         ? "ADC DMA OVERFLOW"
-
         : "WAIT ADC DMA"
     );
 
@@ -595,7 +580,6 @@ static void drawCalibration(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC:%d %s",
@@ -603,16 +587,12 @@ static void drawCalibration(
         d.adc,
 
         d.adcOK
-
         ? "OK"
-
         : "CLIP/BUTA"
     );
   }
 
-  oled.drawStr(
-      0, 33, b
-  );
+  oled.drawStr(0, 33, b);
 
   if (
       d.step > 1 &&
@@ -622,7 +602,6 @@ static void drawCalibration(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC0:%ld d:%+ld",
@@ -630,26 +609,20 @@ static void drawCalibration(
         long(d.draft.adc[0]),
 
         long(
-            d.adc -
-            d.draft.adc[0]
+            d.adc - d.draft.adc[0]
         )
     );
 
   } else {
 
     snprintf(
-
         b,
-
         sizeof(b),
-
         "Tahan pendulum diam"
     );
   }
 
-  oled.drawStr(
-      0, 43, b
-  );
+  oled.drawStr(0, 43, b);
 
   float progress =
 
@@ -664,47 +637,32 @@ static void drawCalibration(
       CAL_STEPS;
 
   drawProgress(
-
       0,
-
       48,
-
       128,
-
       5,
-
       progress
   );
 
   if (
-
       d.calWhy &&
-
       d.status == d.calWhy
-
   ) {
 
     snprintf(
-
         b,
-
         sizeof(b),
-
         "! %.22s",
-
         d.calWhy
     );
 
-    oled.drawStr(
-        0, 63, b
-    );
+    oled.drawStr(0, 63, b);
 
   } else {
 
     oled.drawStr(
 
         0,
-
         63,
 
         d.step == CAL_STEPS
@@ -717,7 +675,7 @@ static void drawCalibration(
 }
 
 // ============================================================================
-// 05. NVS SAVING DISPLAY
+// 09. NVS SAVING DISPLAY
 // ============================================================================
 
 static void drawSaving(
@@ -735,61 +693,33 @@ static void drawSaving(
   );
 
   oled.drawStr(
-
-      0,
-
-      27,
-
-      "Saving to NVS..."
+      0, 27, "Saving to NVS..."
   );
 
   oled.drawStr(
-
-      0,
-
-      39,
-
-      "Motor OFF"
+      0, 39, "Motor OFF"
   );
 
   oled.drawFrame(
-
-      0,
-
-      47,
-
-      128,
-
-      6
+      0, 47, 128, 6
   );
 
   oled.drawBox(
 
-      1 +
-
-      int(
-          (now / 30) % 100
-      ),
+      1 + int((now / 30) % 100),
 
       48,
-
       26,
-
       4
   );
 
   oled.drawStr(
-
-      0,
-
-      63,
-
-      "Do not power off"
+      0, 63, "Do not power off"
   );
 }
 
 // ============================================================================
-// 06. PID TUNING DISPLAY
+// 10. PID TUNING DISPLAY
 // ============================================================================
 
 static void drawPidTuning(
@@ -805,43 +735,27 @@ static void drawPidTuning(
   float values[] = {
 
     d.pidKp,
-
     d.pidKi,
-
     d.pidKd
   };
 
   const char *names[] = {
 
     "KP",
-
     "KI",
-
     "KD"
   };
 
-  for (
-      int i = 0;
-      i < PID_FIELD_COUNT;
-      ++i
-  ) {
+  for (int i = 0; i < PID_FIELD_COUNT; ++i) {
 
-    int y =
-
-        22 +
-
-        i * 11;
+    int y = 22 + i * 11;
 
     if (d.pidField == i) {
 
       oled.drawBox(
-
           0,
-
           y - 8,
-
           128,
-
           10
       );
 
@@ -851,15 +765,12 @@ static void drawPidTuning(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "%s %s : %.1f",
 
         d.pidField == i
-
         ? ">"
-
         : " ",
 
         names[i],
@@ -867,70 +778,44 @@ static void drawPidTuning(
         double(values[i])
     );
 
-    oled.drawStr(
-
-        2,
-
-        y,
-
-        b
-    );
-
+    oled.drawStr(2, y, b);
     oled.setDrawColor(1);
   }
 
-  oled.drawHLine(
-      0, 47, 128
-  );
+  oled.drawHLine(0, 47, 128);
 
   if (
-      d.status &&
-      (
-          !strcmp(
-              d.status,
-              "PID SAVE FAIL"
-          ) ||
 
-          !strcmp(
-              d.status,
-              "PID INVALID"
-          )
+      d.status &&
+
+      (
+          !strcmp(d.status, "PID SAVE FAIL") ||
+
+          !strcmp(d.status, "PID INVALID")
       )
+
   ) {
 
     oled.drawStr(
-
-        0,
-
-        54,
-
-        d.status
+        0, 54, d.status
     );
 
   } else {
 
     oled.drawStr(
-
-        0,
-
-        54,
-
+        0, 54,
         "START:+ STOP:- BOTH:X"
     );
   }
 
   oled.drawStr(
-
-      0,
-
-      63,
-
+      0, 63,
       "HOLD START:> STOP:SAVE"
   );
 }
 
 // ============================================================================
-// 07. RIGHT END REFERENCE CONFIRMATION
+// 11. RIGHT END REFERENCE CONFIRMATION
 // ============================================================================
 
 static void drawConfirm(
@@ -945,10 +830,6 @@ static void drawConfirm(
 
       d.menu == MODE_SWING;
 
-  // --------------------------------------------------------------------------
-  // BALANCE / SWING RIGHT REFERENCE
-  // --------------------------------------------------------------------------
-
   if (rightReference) {
 
     drawHeader(
@@ -961,27 +842,18 @@ static void drawConfirm(
     );
 
     oled.drawStr(
-
-        0,
-
-        20,
-
+        0, 20,
         "Geser cart ke KANAN"
     );
 
     oled.drawStr(
-
-        0,
-
-        29,
-
+        0, 29,
         "Tepat di ujung kalibrasi"
     );
 
     snprintf(
 
         b,
-
         sizeof(b),
 
         "Span:%ld Cnt:%d",
@@ -991,20 +863,14 @@ static void drawConfirm(
         d.count
     );
 
-    oled.drawStr(
-        0, 38, b
-    );
+    oled.drawStr(0, 38, b);
 
     bool hardwareReady =
 
         d.adcDataOK &&
-
         d.encOK &&
-
         d.timerOK &&
-
         d.timingStable &&
-
         !d.motorOn;
 
     if (!hardwareReady) {
@@ -1012,15 +878,11 @@ static void drawConfirm(
       snprintf(
 
           b,
-
           sizeof(b),
-
           "%s",
 
           d.motorOn
-
           ? motorStatus(d)
-
           : hardwareStatus(d)
       );
 
@@ -1028,31 +890,19 @@ static void drawConfirm(
 
         d.status &&
 
-        strcmp(
-            d.status,
-            "SET RIGHT END"
-        ) != 0 &&
+        strcmp(d.status, "SET RIGHT END") != 0 &&
 
-        strcmp(
-            d.status,
-            "WAIT TIMING"
-        ) != 0 &&
+        strcmp(d.status, "WAIT TIMING") != 0 &&
 
-        strcmp(
-            d.status,
-            "WAIT ADC DMA"
-        ) != 0
+        strcmp(d.status, "WAIT ADC DMA") != 0
 
     ) {
 
       snprintf(
 
           b,
-
           sizeof(b),
-
           "%.24s",
-
           d.status
       );
 
@@ -1061,16 +911,13 @@ static void drawConfirm(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "Lepas tangan dari rel!"
       );
     }
 
-    oled.drawStr(
-        0, 50, b
-    );
+    oled.drawStr(0, 50, b);
 
     drawFooter(
         "START:HOME STOP:BATAL"
@@ -1079,28 +926,20 @@ static void drawConfirm(
     return;
   }
 
-  // --------------------------------------------------------------------------
-  // LEGACY AUTOMATIC TRACK
-  // --------------------------------------------------------------------------
+  // Legacy automatic track.
 
   drawHeader(
       "UKUR TRACK | SIAP GERAK"
   );
 
   oled.drawStr(
-
-      0,
-
-      21,
-
+      0, 21,
       "Cart cari ujung KIRI"
   );
 
   oled.drawStr(
 
-      0,
-
-      30,
+      0, 30,
 
       d.savedSpan > 0
 
@@ -1110,20 +949,12 @@ static void drawConfirm(
   );
 
   oled.drawStr(
-
-      0,
-
-      39,
-
+      0, 39,
       "Pendulum tergantung"
   );
 
   oled.drawStr(
-
-      0,
-
-      48,
-
+      0, 48,
       "Jauhkan tangan dari rel"
   );
 
@@ -1133,7 +964,7 @@ static void drawConfirm(
 }
 
 // ============================================================================
-// 08. MANUAL TRACK DISPLAY
+// 12. MANUAL TRACK DISPLAY
 // ============================================================================
 
 static void drawTrackManual(
@@ -1145,7 +976,6 @@ static void drawTrackManual(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "TRACK MANUAL %u/2",
@@ -1156,19 +986,13 @@ static void drawTrackManual(
   drawHeader(b);
 
   oled.drawStr(
-
-      0,
-
-      22,
-
+      0, 22,
       "MOTOR OFF. Geser ke:"
   );
 
   oled.drawStr(
 
-      0,
-
-      31,
+      0, 31,
 
       d.step == 1
 
@@ -1180,7 +1004,6 @@ static void drawTrackManual(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "Count:%d%s",
@@ -1188,34 +1011,24 @@ static void drawTrackManual(
       d.count,
 
       d.encOK
-
       ? ""
-
       : " ENC!"
   );
 
-  oled.drawStr(
-      0, 42, b
-  );
+  oled.drawStr(0, 42, b);
 
   snprintf(
 
       b,
-
       sizeof(b),
-
       "%.24s",
 
       d.status
-
       ? d.status
-
       : "-"
   );
 
-  oled.drawStr(
-      0, 51, b
-  );
+  oled.drawStr(0, 51, b);
 
   drawFooter(
 
@@ -1228,7 +1041,7 @@ static void drawTrackManual(
 }
 
 // ============================================================================
-// 09. AUTOMATIC TRACK DISPLAY
+// 13. AUTOMATIC TRACK DISPLAY
 // ============================================================================
 
 static void drawTrackAutomatic(
@@ -1264,76 +1077,37 @@ static void drawTrackAutomatic(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "Cnt:%d PWM:%+d",
 
       d.count,
-
       d.pwm
   );
 
-  oled.drawStr(
-      0, 31, b
-  );
+  oled.drawStr(0, 31, b);
 
-  oled.drawHLine(
-
-      4,
-
-      42,
-
-      120
-  );
-
-  oled.drawVLine(
-
-      4,
-
-      37,
-
-      6
-  );
-
-  oled.drawVLine(
-
-      123,
-
-      37,
-
-      6
-  );
+  oled.drawHLine(4, 42, 120);
+  oled.drawVLine(4, 37, 6);
+  oled.drawVLine(123, 37, 6);
 
   int cx =
 
       d.trackStep == T_LEFT
 
-      ? 64 - int(
-          (now / 15) % 56
-        )
+      ? 64 - int((now / 15) % 56)
 
-      : 8 + int(
-          (now / 15) % 112
-        );
+      : 8 + int((now / 15) % 112);
 
   oled.drawBox(
-
       cx - 3,
-
       38,
-
       7,
-
       4
   );
 
   oled.drawStr(
-
-      0,
-
-      52,
-
+      0, 52,
       "Deteksi macet di ujung"
   );
 
@@ -1343,7 +1117,7 @@ static void drawTrackAutomatic(
 }
 
 // ============================================================================
-// 10. HOMING DISPLAY
+// 14. HOMING DISPLAY
 // ============================================================================
 
 static void drawHoming(
@@ -1364,36 +1138,28 @@ static void drawHoming(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "Span:%.0f Cnt:%d",
 
       double(d.span),
-
       d.count
   );
 
-  oled.drawStr(
-      0, 21, b
-  );
+  oled.drawStr(0, 21, b);
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "Pos:%+.1f%% PWM:%+d",
 
       double(d.pos),
-
       d.pwm
   );
 
-  oled.drawStr(
-      0, 31, b
-  );
+  oled.drawStr(0, 31, b);
 
   float progress =
 
@@ -1416,41 +1182,29 @@ static void drawHoming(
       : 0.0f;
 
   drawProgress(
-
       0,
-
       36,
-
       100,
-
       8,
-
       progress
   );
 
   snprintf(
 
       b,
-
       sizeof(b),
-
       "%d%%",
 
       int(progress)
   );
 
-  oled.drawStr(
-      103, 43, b
-  );
+  oled.drawStr(103, 43, b);
 
   if (
 
       !d.adcDataOK ||
-
       !d.encOK ||
-
       !d.timerOK ||
-
       !d.timingStable
 
   ) {
@@ -1458,9 +1212,7 @@ static void drawHoming(
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%.24s",
 
         hardwareStatus(d)
@@ -1471,7 +1223,6 @@ static void drawHoming(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "%.0fHz %s",
@@ -1486,9 +1237,7 @@ static void drawHoming(
     );
   }
 
-  oled.drawStr(
-      0, 53, b
-  );
+  oled.drawStr(0, 53, b);
 
   drawFooter(
       "STOP:CANCEL"
@@ -1496,7 +1245,7 @@ static void drawHoming(
 }
 
 // ============================================================================
-// 11. HARDWARE DIAGNOSTIC DISPLAY
+// 15. HARDWARE DIAGNOSTIC DISPLAY
 // ============================================================================
 
 static void drawHardwareRows(
@@ -1508,7 +1257,6 @@ static void drawHardwareRows(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "CTRL:%.0fHz DT:%.2fms",
@@ -1518,16 +1266,13 @@ static void drawHardwareRows(
       double(d.dtMs)
   );
 
-  oled.drawStr(
-      0, 17, b
-  );
+  oled.drawStr(0, 17, b);
 
   if (d.adcDataOK) {
 
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC:%d AGE:%luus",
@@ -1542,23 +1287,18 @@ static void drawHardwareRows(
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%s",
 
         hardwareStatus(d)
     );
   }
 
-  oled.drawStr(
-      0, 26, b
-  );
+  oled.drawStr(0, 26, b);
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "EX:%luus JIT:%luus",
@@ -1568,13 +1308,11 @@ static void drawHardwareRows(
       (unsigned long)d.controlJitterUs
   );
 
-  oled.drawStr(
-      0, 35, b
-  );
+  oled.drawStr(0, 35, b);
 }
 
 // ============================================================================
-// 12. SWING UP DISPLAY
+// 16. SWING UP DISPLAY
 // ============================================================================
 
 static void drawSwing(
@@ -1585,7 +1323,6 @@ static void drawSwing(
   char b[64];
 
   bool moving =
-
       d.page == SWINGING;
 
   drawHeader(
@@ -1597,10 +1334,6 @@ static void drawSwing(
       : "SWING UP | MONITOR"
   );
 
-  // Tampilan bergantian:
-  // - data pendulum
-  // - diagnostik hardware
-
   bool showHardware =
 
       (now / 2000u) % 3u == 2u;
@@ -1610,7 +1343,6 @@ static void drawSwing(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "CTRL:%.0fHz DT:%.2fms",
@@ -1620,14 +1352,11 @@ static void drawSwing(
         double(d.dtMs)
     );
 
-    oled.drawStr(
-        0, 21, b
-    );
+    oled.drawStr(0, 21, b);
 
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC:%s ENC:%s T:%s",
@@ -1645,14 +1374,11 @@ static void drawSwing(
         : "!"
     );
 
-    oled.drawStr(
-        0, 31, b
-    );
+    oled.drawStr(0, 31, b);
 
     snprintf(
 
         b,
-
         sizeof(b),
 
         "HW:%+d DUTY:%.1f%%",
@@ -1662,22 +1388,15 @@ static void drawSwing(
         double(d.pwmDutyPct)
     );
 
-    oled.drawStr(
-        0, 41, b
-    );
+    oled.drawStr(0, 41, b);
 
   } else {
-
-    // ------------------------------------------------------------------------
-    // ANGLE AND ANGULAR VELOCITY
-    // ------------------------------------------------------------------------
 
     if (d.thetaOK) {
 
       snprintf(
 
           b,
-
           sizeof(b),
 
           "A:%+.1f W:%+.0f",
@@ -1692,7 +1411,6 @@ static void drawSwing(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "ADC DMA INVALID"
@@ -1703,7 +1421,6 @@ static void drawSwing(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "A:BUTA ADC:%d",
@@ -1712,20 +1429,13 @@ static void drawSwing(
       );
     }
 
-    oled.drawStr(
-        0, 21, b
-    );
-
-    // ------------------------------------------------------------------------
-    // CART POSITION AND ENERGY
-    // ------------------------------------------------------------------------
+    oled.drawStr(0, 21, b);
 
     if (d.referenced) {
 
       snprintf(
 
           b,
-
           sizeof(b),
 
           "X:%+.1f E:%.2f #%u",
@@ -1746,27 +1456,19 @@ static void drawSwing(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "X:-- REF INVALID"
       );
     }
 
-    oled.drawStr(
-        0, 31, b
-    );
-
-    // ------------------------------------------------------------------------
-    // PWM STATUS
-    // ------------------------------------------------------------------------
+    oled.drawStr(0, 31, b);
 
     if (d.swingMapOK) {
 
       snprintf(
 
           b,
-
           sizeof(b),
 
           "PWM:%+d DUTY:%.1f%%",
@@ -1781,27 +1483,18 @@ static void drawSwing(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "MAP:%.20s",
 
           d.mapWhy
-
           ? d.mapWhy
-
           : "-"
       );
     }
 
-    oled.drawStr(
-        0, 41, b
-    );
+    oled.drawStr(0, 41, b);
   }
-
-  // --------------------------------------------------------------------------
-  // SWING SYSTEM STATUS
-  // --------------------------------------------------------------------------
 
   const char *message;
 
@@ -1820,11 +1513,8 @@ static void drawSwing(
   } else if (
 
       !d.adcDataOK ||
-
       !d.encOK ||
-
       !d.timerOK ||
-
       !d.timingStable
 
   ) {
@@ -1851,21 +1541,15 @@ static void drawSwing(
   snprintf(
 
       b,
-
       sizeof(b),
-
       "%.24s",
 
       message
-
       ? message
-
       : "-"
   );
 
-  oled.drawStr(
-      0, 51, b
-  );
+  oled.drawStr(0, 51, b);
 
   drawFooter(
 
@@ -1878,7 +1562,7 @@ static void drawSwing(
 }
 
 // ============================================================================
-// 13. BALANCE SENSOR ROWS
+// 17. BALANCE SENSOR ROWS
 // ============================================================================
 
 static void drawBalanceSensors(
@@ -1887,9 +1571,7 @@ static void drawBalanceSensors(
 ) {
 
   char b[64];
-
   char a[24];
-
   char x[24];
 
   if (d.adcDataOK) {
@@ -1897,19 +1579,15 @@ static void drawBalanceSensors(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC:%d Cnt:%d%s",
 
         d.adc,
-
         d.count,
 
         d.encOK
-
         ? ""
-
         : "!"
     );
 
@@ -1918,7 +1596,6 @@ static void drawBalanceSensors(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "ADC INVALID Cnt:%d",
@@ -1927,20 +1604,15 @@ static void drawBalanceSensors(
     );
   }
 
-  oled.drawStr(
-      0, 17, b
-  );
+  oled.drawStr(0, 17, b);
 
-  // --------------------------------------------------------------------------
-  // PENDULUM ANGLE
-  // --------------------------------------------------------------------------
+  // Pendulum angle.
 
   if (d.thetaOK) {
 
     snprintf(
 
         a,
-
         sizeof(a),
 
         "A:%+.1fdeg",
@@ -1960,7 +1632,6 @@ static void drawBalanceSensors(
     snprintf(
 
         a,
-
         sizeof(a),
 
         "A:%s",
@@ -1978,25 +1649,20 @@ static void drawBalanceSensors(
             : (
 
                 !d.adcOK
-
                 ? "CLIP"
-
                 : "OUT"
               )
           )
     );
   }
 
-  // --------------------------------------------------------------------------
-  // CART POSITION
-  // --------------------------------------------------------------------------
+  // Cart position.
 
   if (d.referenced) {
 
     snprintf(
 
         x,
-
         sizeof(x),
 
         "X:%+.1f%%",
@@ -2007,42 +1673,29 @@ static void drawBalanceSensors(
   } else {
 
     snprintf(
-
-        x,
-
-        sizeof(x),
-
-        "X:--"
+        x, sizeof(x), "X:--"
     );
   }
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "%s %s",
 
-      a,
-
-      x
+      a, x
   );
 
-  oled.drawStr(
-      0, 26, b
-  );
+  oled.drawStr(0, 26, b);
 
-  // --------------------------------------------------------------------------
-  // PENDULUM ANGULAR VELOCITY
-  // --------------------------------------------------------------------------
+  // Angular velocity.
 
   if (d.thetaOK) {
 
     snprintf(
 
         a,
-
         sizeof(a),
 
         "W:%+.0f",
@@ -2053,25 +1706,17 @@ static void drawBalanceSensors(
   } else {
 
     snprintf(
-
-        a,
-
-        sizeof(a),
-
-        "W:--"
+        a, sizeof(a), "W:--"
     );
   }
 
-  // --------------------------------------------------------------------------
-  // CART VELOCITY
-  // --------------------------------------------------------------------------
+  // Cart velocity.
 
   if (d.referenced) {
 
     snprintf(
 
         x,
-
         sizeof(x),
 
         "V:%+.1f%%/s",
@@ -2082,35 +1727,25 @@ static void drawBalanceSensors(
   } else {
 
     snprintf(
-
-        x,
-
-        sizeof(x),
-
-        "V:--"
+        x, sizeof(x), "V:--"
     );
   }
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "%s %s",
 
-      a,
-
-      x
+      a, x
   );
 
-  oled.drawStr(
-      0, 35, b
-  );
+  oled.drawStr(0, 35, b);
 }
 
 // ============================================================================
-// 14. BALANCE PID PARAMETER ROWS
+// 18. BALANCE PID PARAMETER ROWS
 // ============================================================================
 
 static void drawBalanceParams(
@@ -2123,7 +1758,6 @@ static void drawBalanceParams(
   snprintf(
 
       b,
-
       sizeof(b),
 
       "KP:%.0f KI:%.1f KD:%.1f",
@@ -2135,14 +1769,11 @@ static void drawBalanceParams(
       double(p.kd)
   );
 
-  oled.drawStr(
-      0, 17, b
-  );
+  oled.drawStr(0, 17, b);
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "PKP:%.3f PKD:%.3f",
@@ -2152,14 +1783,11 @@ static void drawBalanceParams(
       double(p.posKd)
   );
 
-  oled.drawStr(
-      0, 26, b
-  );
+  oled.drawStr(0, 26, b);
 
   snprintf(
 
       b,
-
       sizeof(b),
 
       "FRIC:%.0f TRIM:%+.1f",
@@ -2169,13 +1797,11 @@ static void drawBalanceParams(
       double(d.trim)
   );
 
-  oled.drawStr(
-      0, 35, b
-  );
+  oled.drawStr(0, 35, b);
 }
 
 // ============================================================================
-// 15. BALANCE DISPLAY
+// 19. BALANCE DISPLAY
 // ============================================================================
 
 static void drawBalance(
@@ -2187,28 +1813,19 @@ static void drawBalance(
   char b[64];
 
   bool running =
-
       d.page == BALANCING;
 
   bool swing =
-
       d.menu == MODE_SWING;
 
-  // --------------------------------------------------------------------------
-  // INVERTED HEADER
-  // --------------------------------------------------------------------------
+  // Inverted header.
 
-  oled.drawBox(
-      0, 0, 128, 9
-  );
-
+  oled.drawBox(0, 0, 128, 9);
   oled.setDrawColor(0);
 
   oled.drawStr(
 
-      2,
-
-      7,
+      2, 7,
 
       running
 
@@ -2226,16 +1843,7 @@ static void drawBalance(
 
   oled.setDrawColor(1);
 
-  // --------------------------------------------------------------------------
-  // ALTERNATING DATA PAGES
-  // --------------------------------------------------------------------------
-  //
-  // Page 0 : Sensor data
-  // Page 1 : PID parameters
-  // Page 2 : Hardware diagnostics
-  //
-  // Tidak memerlukan tombol tambahan.
-  // --------------------------------------------------------------------------
+  // Alternate display every 2 seconds.
 
   uint32_t infoPage =
 
@@ -2244,19 +1852,13 @@ static void drawBalance(
   if (infoPage == 0) {
 
     drawBalanceSensors(
-
-        d,
-
-        running
+        d, running
     );
 
   } else if (infoPage == 1) {
 
     drawBalanceParams(
-
-        d,
-
-        p
+        d, p
     );
 
   } else {
@@ -2264,9 +1866,7 @@ static void drawBalance(
     drawHardwareRows(d);
   }
 
-  // --------------------------------------------------------------------------
-  // PWM OUTPUT
-  // --------------------------------------------------------------------------
+  // PWM output.
 
   if (running) {
 
@@ -2275,7 +1875,6 @@ static void drawBalance(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "HW:%+d DUTY:%.1f%%",
@@ -2290,7 +1889,6 @@ static void drawBalance(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "PWM:%+d A*:%.1f",
@@ -2306,7 +1904,6 @@ static void drawBalance(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "PWM:%d %s",
@@ -2317,13 +1914,9 @@ static void drawBalance(
     );
   }
 
-  oled.drawStr(
-      0, 44, b
-  );
+  oled.drawStr(0, 44, b);
 
-  // --------------------------------------------------------------------------
-  // BALANCE STATE MESSAGE
-  // --------------------------------------------------------------------------
+  // Balance status.
 
   if (running) {
 
@@ -2335,7 +1928,6 @@ static void drawBalance(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "BALANCE (COBA #%u)",
@@ -2348,7 +1940,6 @@ static void drawBalance(
       snprintf(
 
           b,
-
           sizeof(b),
 
           "PID ACTIVE %.0fHz",
@@ -2362,9 +1953,7 @@ static void drawBalance(
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%s",
 
         motorStatus(d)
@@ -2375,7 +1964,6 @@ static void drawBalance(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "READY: START"
@@ -2384,11 +1972,8 @@ static void drawBalance(
   } else if (
 
       !d.adcDataOK ||
-
       !d.encOK ||
-
       !d.timerOK ||
-
       !d.timingStable
 
   ) {
@@ -2404,34 +1989,28 @@ static void drawBalance(
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%.24s",
 
         message
-
         ? message
-
         : "-"
     );
 
   } else if (
+
       (now / 1200u) % 2u == 0
+
   ) {
 
     snprintf(
 
         b,
-
         sizeof(b),
-
         "%.24s",
 
         d.status
-
         ? d.status
-
         : "-"
     );
 
@@ -2440,22 +2019,17 @@ static void drawBalance(
     snprintf(
 
         b,
-
         sizeof(b),
 
         "WAIT: %.18s",
 
         d.reason
-
         ? d.reason
-
         : "-"
     );
   }
 
-  oled.drawStr(
-      0, 53, b
-  );
+  oled.drawStr(0, 53, b);
 
   drawFooter(
 
@@ -2468,7 +2042,7 @@ static void drawBalance(
 }
 
 // ============================================================================
-// 16. MAIN DISPLAY ROUTER
+// 20. MAIN DISPLAY ROUTER
 // ============================================================================
 
 void drawDisplay(
@@ -2482,29 +2056,17 @@ void drawDisplay(
 
   oled.setDrawColor(1);
 
-  oled.setFont(
-      u8g2_font_5x7_tf
-  );
+  oled.setFont(u8g2_font_5x7_tf);
 
   switch (d.page) {
-
-    // ------------------------------------------------------------------------
-    // MENU
-    // ------------------------------------------------------------------------
 
     case MENU:
 
       drawMenu(
-          d,
-          now,
-          age
+          d, now, age
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // ANGLE CALIBRATION
-    // ------------------------------------------------------------------------
 
     case CAL_ANGLE:
 
@@ -2512,22 +2074,13 @@ void drawDisplay(
 
       break;
 
-    // ------------------------------------------------------------------------
-    // CALIBRATION SAVING
-    // ------------------------------------------------------------------------
-
     case SAVING:
 
       drawSaving(
-          false,
-          now
+          false, now
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // PID TUNING
-    // ------------------------------------------------------------------------
 
     case PID_TUNE:
 
@@ -2535,22 +2088,13 @@ void drawDisplay(
 
       break;
 
-    // ------------------------------------------------------------------------
-    // PID SAVING
-    // ------------------------------------------------------------------------
-
     case PID_SAVING:
 
       drawSaving(
-          true,
-          now
+          true, now
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // RIGHT END CONFIRMATION
-    // ------------------------------------------------------------------------
 
     case CONFIRM:
 
@@ -2558,32 +2102,19 @@ void drawDisplay(
 
       break;
 
-    // ------------------------------------------------------------------------
-    // MANUAL TRACK
-    // ------------------------------------------------------------------------
-
     case TRACKM:
 
       drawTrackManual(d);
 
       break;
 
-    // ------------------------------------------------------------------------
-    // AUTOMATIC TRACK
-    // ------------------------------------------------------------------------
-
     case TRACK:
 
       drawTrackAutomatic(
-          d,
-          now
+          d, now
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // HOMING AND SETTLING
-    // ------------------------------------------------------------------------
 
     case HOMING:
 
@@ -2593,52 +2124,34 @@ void drawDisplay(
 
       break;
 
-    // ------------------------------------------------------------------------
-    // SWING UP
-    // ------------------------------------------------------------------------
-
     case SWINGING:
 
       drawSwing(
-          d,
-          now
+          d, now
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // BALANCE RUNNING
-    // ------------------------------------------------------------------------
 
     case BALANCING:
 
       drawBalance(
-          d,
-          p,
-          now
+          d, p, now
       );
 
       break;
-
-    // ------------------------------------------------------------------------
-    // LIVE MONITOR
-    // ------------------------------------------------------------------------
 
     case LIVE:
 
       if (d.menu == MODE_SWING) {
 
         drawSwing(
-            d,
-            now
+            d, now
         );
 
       } else {
 
         drawBalance(
-            d,
-            p,
-            now
+            d, p, now
         );
       }
 
@@ -2651,11 +2164,8 @@ void drawDisplay(
       );
 
       oled.drawStr(
-
           0,
-
           30,
-
           "STOP SYSTEM"
       );
 
