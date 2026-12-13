@@ -5,11 +5,10 @@
 #include "utils.h"
 
 #include <math.h>
-#include <string.h>
 #include <stdlib.h>
 
 // ============================================================================
-// GENERAL CONTROLLER FUNCTIONS
+// GENERAL CONTROLLER
 // ============================================================================
 
 bool Controller::trackMenu() const {
@@ -43,7 +42,6 @@ void Controller::refreshMap() {
 
   est.reset(nowMs);
 
-  // Peta sudut baru: koreksi lama tidak berlaku
   trim = trimObs = trimInt = goodObs = goodInt = 0;
 }
 
@@ -81,7 +79,6 @@ void Controller::setParams(const Params &p) {
   if (!paramsValid(p))
     return;
 
-  // Jika nol sudut bergeser, estimator mengambil ulang data
   if (fabsf(p.zoff - P.zoff) > 1e-6f) {
 
     est.reset(nowMs);
@@ -137,10 +134,11 @@ void Controller::updatePosition(const Sample &s) {
     prevPos = d.pos;
     posPrevOK = true;
 
-    // Belt slip atau referensi salah
+    // Proteksi referensi salah atau belt slip
     if (fabsf(d.pos) > 100.0f + MAX_POS_OVERRUN_PCT) {
 
-      d.referenced = d.trackOK = false;
+      d.referenced = false;
+      d.trackOK = false;
 
       posPrevOK = false;
 
@@ -152,9 +150,11 @@ void Controller::updatePosition(const Sample &s) {
 
   } else {
 
-    d.pos = d.vel = 0;
+    d.pos = 0;
+    d.vel = 0;
 
     edgeRawVel = 0;
+
     posPrevOK = false;
   }
 }
@@ -163,13 +163,16 @@ void Controller::updateSensors(const Sample &s) {
 
   d.adc = s.adc;
   d.count = s.count;
+
   d.encOK = s.encOK;
   d.adcOK = adcValid(s.adc);
 
   d.dtMs = s.dt * 1000.0f;
 
-  if (!s.encOK)
-    d.referenced = d.trackOK = false;
+  if (!s.encOK) {
+    d.referenced = false;
+    d.trackOK = false;
+  }
 
   bool wasTracking = est.tracking;
 
@@ -187,7 +190,9 @@ void Controller::updateSensors(const Sample &s) {
   if (wasTracking && !est.tracking)
     blindSince = s.ms;
 
-  if (!est.tracking && !wasTracking && blindSince == 0)
+  if (!est.tracking &&
+      !wasTracking &&
+      blindSince == 0)
     blindSince = s.ms;
 
   d.thetaOK = est.tracking;
@@ -195,10 +200,14 @@ void Controller::updateSensors(const Sample &s) {
   d.rawTheta = est.raw;
 
   d.theta = est.theta;
-  d.omega = est.tracking ? est.omega : 0.0f;
 
-  d.energy = est.tracking ?
-             energyOf(est.theta, est.omega) : -9.0f;
+  d.omega = est.tracking
+      ? est.omega
+      : 0.0f;
+
+  d.energy = est.tracking
+      ? energyOf(est.theta, est.omega)
+      : -9.0f;
 
   d.trim = trim;
 
@@ -208,7 +217,13 @@ void Controller::updateSensors(const Sample &s) {
   updatePosition(s);
 }
 
-const char *Controller::startReason(const Sample &s) const {
+// ============================================================================
+// START VALIDATION
+// ============================================================================
+
+const char *Controller::startReason(
+    const Sample &s
+) const {
 
   if (!d.calibrated)
     return "NEED CAL";
@@ -225,11 +240,10 @@ const char *Controller::startReason(const Sample &s) const {
   if (s.limitL || s.limitR)
     return "LIMIT SWITCH";
 
-  // Swing dapat dimulai dari kondisi sudut apa pun
   if (d.menu == MODE_SWING) {
 
-    if (!map.ok)
-      return "ANGLE MAP BAD";
+    if (!map.swingOK)
+      return "SWING MAP BAD";
 
     return nullptr;
   }
@@ -237,12 +251,10 @@ const char *Controller::startReason(const Sample &s) const {
   if (!d.adcOK)
     return "ADC INVALID";
 
-  // Sudut dibandingkan dengan hasil automatic trim
   if (!est.tracking ||
       !est.rawOK ||
       fabsf(est.raw - trim) > START_ANGLE ||
       fabsf(est.theta - trim) > START_ANGLE)
-
     return "ANGLE NOT ZERO";
 
   if (fabsf(d.pos) > START_POS_PCT)
@@ -262,7 +274,8 @@ void Controller::updateReady(const Sample &s) {
   const char *reason = startReason(s);
 
   if (d.page != LIVE ||
-      (d.menu != MODE_BAL && d.menu != MODE_SWING) ||
+      (d.menu != MODE_BAL &&
+       d.menu != MODE_SWING) ||
       reason) {
 
     readyTracking = false;
@@ -287,14 +300,18 @@ void Controller::updateReady(const Sample &s) {
 }
 
 // ============================================================================
-// GENERAL CONTROL AND SAFETY
+// CONTROL RESET AND SAFETY
 // ============================================================================
 
 void Controller::resetControl() {
 
+  preciseValid = false;
+  precisePwm = 0;
+
   d.pwm = 0;
   d.rawPWM = 0;
   d.exc = 0;
+
   d.angleTarget = 0;
 
   tiltState = 0;
@@ -313,7 +330,10 @@ void Controller::brake() {
   brakeUntil = nowMs + BRAKE_MS;
 }
 
-void Controller::fail(const char *reason, bool loseReference) {
+void Controller::fail(
+    const char *reason,
+    bool loseReference
+) {
 
   if (d.page == BALANCING)
     keepGoodTrim();
@@ -327,10 +347,12 @@ void Controller::fail(const char *reason, bool loseReference) {
   d.fPhase = d.swPhase;
 
   d.fPwm = lastPwm;
+
   d.fPos = d.pos;
   d.fVel = d.vel;
 
   d.fTheta = d.thetaOK ? d.theta : NAN;
+
   d.fOmega = d.omega;
   d.fEnergy = d.energy;
 
@@ -340,11 +362,15 @@ void Controller::fail(const char *reason, bool loseReference) {
   d.page = trackMenu() ? MENU : LIVE;
 
   d.status = reason;
+
   d.trackStep = T_IDLE;
   d.swPhase = SW_NONE;
 
-  if (loseReference)
-    d.referenced = d.trackOK = false;
+  if (loseReference) {
+
+    d.referenced = false;
+    d.trackOK = false;
+  }
 
   resetControl();
 }
@@ -369,6 +395,7 @@ void Controller::stop() {
 
     d.step = 0;
     d.page = MENU;
+
     d.status = "CAL CANCELLED";
 
   } else if (
@@ -393,12 +420,11 @@ void Controller::stop() {
   }
 }
 
-// Proteksi ujung berdasarkan prediksi jarak pengereman
 const char *Controller::edgeRisk(float limit) const {
 
-  float v =
-      fabsf(edgeRawVel) > fabsf(d.vel) ?
-      edgeRawVel : d.vel;
+  float v = fabsf(edgeRawVel) > fabsf(d.vel)
+      ? edgeRawVel
+      : d.vel;
 
   float pStop = d.pos + v * EDGE_STOP_S;
 
@@ -416,22 +442,33 @@ const char *Controller::edgeRisk(float limit) const {
   return nullptr;
 }
 
-// Kompensasi gesekan kontinu menggunakan tanh
+// ============================================================================
+// FRICTION COMPENSATION
+// ============================================================================
+
 float Controller::frictionComp(float u, float dt) {
 
-  fricLP += lpfA(P.fricHz, dt) * (u - fricLP);
+  fricLP += lpfA(P.fricHz, dt) *
+            (u - fricLP);
 
-  float comp =
-      P.fricWidth > 0.5f ?
-      P.fricPwm * tanhf(fricLP / P.fricWidth) :
-      (fricLP > 0 ?
-       P.fricPwm :
-       (fricLP < 0 ? -P.fricPwm : 0.0f));
+  float comp = P.fricWidth > 0.5f
+
+      ? P.fricPwm *
+        tanhf(fricLP / P.fricWidth)
+
+      : (fricLP > 0
+          ? P.fricPwm
+          : (fricLP < 0
+              ? -P.fricPwm
+              : 0.0f));
 
   return u + comp;
 }
 
-// Proteksi motor atau encoder macet
+// ============================================================================
+// MOTOR STALL DETECTION
+// ============================================================================
+
 bool Controller::stallCheck(
     const Sample &s,
     const char *msg
@@ -440,14 +477,17 @@ bool Controller::stallCheck(
   if (abs(d.pwm) >= BALANCE_STALL_PWM) {
 
     if (!stallTracking ||
-        abs(s.count - stallCount) >= BALANCE_PROGRESS_COUNTS) {
+        abs(s.count - stallCount) >=
+        BALANCE_PROGRESS_COUNTS) {
 
       stallTracking = true;
+
       stallSince = s.ms;
       stallCount = s.count;
 
     } else if (
-        uint32_t(s.ms - stallSince) >= BALANCE_STALL_MS
+        uint32_t(s.ms - stallSince) >=
+        BALANCE_STALL_MS
     ) {
 
       fail(msg, true);
@@ -463,7 +503,7 @@ bool Controller::stallCheck(
 }
 
 // ============================================================================
-// MODE SELECTION AND CALIBRATION
+// MENU AND MODE SELECTION
 // ============================================================================
 
 void Controller::openMode() {
@@ -482,22 +522,42 @@ void Controller::openMode() {
       d.draft.adc[i] = -1;
 
     d.step = 1;
+
     d.page = CAL_ANGLE;
     d.status = "CAL START";
+
     d.calWhy = nullptr;
 
     return;
   }
 
-  // Pengukuran track manual
   if (d.menu == MODE_TRACKM) {
 
-    d.referenced = d.trackOK = false;
+    d.referenced = false;
+    d.trackOK = false;
+
     posPrevOK = false;
 
     d.step = 1;
     d.page = TRACKM;
+
     d.status = "GESER KE UJUNG KIRI";
+
+    return;
+  }
+
+  // OPTIMIZED:
+  // Automatic stall-based track measurement disabled by default
+
+  if (!ALLOW_STALL_TRACK &&
+      (d.menu == MODE_TRACK ||
+       !d.trackOK ||
+       !d.referenced)) {
+
+    d.page = MENU;
+    d.menu = MODE_TRACKM;
+
+    d.status = "UKUR TRACK MANUAL";
 
     return;
   }
@@ -514,18 +574,25 @@ void Controller::openMode() {
 
   d.page = CONFIRM;
 
-  d.status =
-      (forceTrack || !d.trackOK) ?
-      "START: UKUR TRACK" :
-      "START: KE TENGAH";
+  d.status = (forceTrack || !d.trackOK)
+
+      ? "START: UKUR TRACK"
+      : "START: KE TENGAH";
 }
+
+// ============================================================================
+// ANGLE CALIBRATION
+// ============================================================================
 
 void Controller::capture(const Sample &s) {
 
   if (d.step >= 1 && d.step <= CAL_STEPS) {
 
-    if (const char *why =
-        calStepWhy(d.step, d.draft.adc, s.adc)) {
+    if (const char *why = calStepWhy(
+        d.step,
+        d.draft.adc,
+        s.adc
+    )) {
 
       d.status = why;
       d.calWhy = why;
@@ -554,6 +621,7 @@ void Controller::capture(const Sample &s) {
       d.page = MENU;
 
       d.status = "CAL INVALID-OLD KEPT";
+
       d.calWhy = d.status;
 
       ++d.calFailSeq;
@@ -561,16 +629,18 @@ void Controller::capture(const Sample &s) {
       return;
     }
 
-    // Penyimpanan NVS dilakukan oleh Core 0
     saveRequested = true;
 
     d.page = SAVING;
     d.step = 0;
+
     d.status = "SAVING CAL";
   }
 }
 
-void Controller::saved(const StorageResult &result) {
+void Controller::saved(
+    const StorageResult &result
+) {
 
   if (d.page != SAVING)
     return;
@@ -583,6 +653,7 @@ void Controller::saved(const StorageResult &result) {
 
     d.active = result.cal;
     d.calibrated = true;
+
     d.status = "CAL SAVED";
     d.calWhy = nullptr;
 
@@ -603,13 +674,25 @@ void Controller::saved(const StorageResult &result) {
 
 void Controller::startTrack(const Sample &s) {
 
+  if (!ALLOW_STALL_TRACK) {
+
+    d.page = MENU;
+    d.menu = MODE_TRACKM;
+
+    d.status = "UKUR TRACK MANUAL";
+
+    return;
+  }
+
   if (!s.encOK || !s.timingOK) {
 
     fail("TRACK NOT READY");
     return;
   }
 
-  d.referenced = d.trackOK = false;
+  d.referenced = false;
+  d.trackOK = false;
+
   posPrevOK = false;
 
   d.trackStep = T_LEFT;
@@ -617,22 +700,34 @@ void Controller::startTrack(const Sample &s) {
   beginSeek(s);
 
   d.page = TRACK;
+
   d.status = "CARI UJUNG KIRI";
 }
 
 void Controller::beginSeek(const Sample &s) {
 
-  tStepMs = tBestMs = tWinMs = tFastMs = s.ms;
+  tStepMs = s.ms;
+  tBestMs = s.ms;
+  tWinMs = s.ms;
+  tFastMs = s.ms;
 
-  tStartCount = tBest = tWinCount = tFastCount = s.count;
+  tStartCount = s.count;
+  tBest = s.count;
+  tWinCount = s.count;
+  tFastCount = s.count;
+
+  tRates[0] = tRates[1] = tRates[2] = 0;
 
   tSeek = int(P.seekPwm);
 
   tBoost = 0;
+
   tCruise = 0;
   tCruise50 = 0;
+
   tLowWin = 0;
   tSlowSince = 0;
+
   tDir = 0;
 }
 
@@ -654,6 +749,12 @@ void Controller::trackEnd(
 
 void Controller::trackTick(const Sample &s) {
 
+  if (s.limitL || s.limitR) {
+
+    fail("TRACK LIMIT SWITCH", true);
+    return;
+  }
+
   if (!s.encOK) {
 
     fail("TRACK ENC ERROR", true);
@@ -666,18 +767,18 @@ void Controller::trackTick(const Sample &s) {
     return;
   }
 
-  // Berhenti sementara setelah mencapai ujung kiri
   if (d.trackStep == T_PAUSE) {
 
     d.pwm = 0;
 
-    if (uint32_t(s.ms - tStepMs) >= TRACK_PAUSE_MS) {
+    if (uint32_t(s.ms - tStepMs) >=
+        TRACK_PAUSE_MS) {
 
-      // Gunakan panjang lintasan yang tersimpan dalam NVS
       if (savedSpan > 0) {
 
         if (abs(tMovedLeft) > 50 &&
-            ((tMovedLeft > 0) == (savedSign > 0))) {
+            ((tMovedLeft > 0) ==
+             (savedSign > 0))) {
 
           fail("ARAH SPAN BEDA", true);
           return;
@@ -709,7 +810,8 @@ void Controller::trackTick(const Sample &s) {
 
   int dir = d.trackStep == T_LEFT ? -1 : 1;
 
-  if (uint32_t(s.ms - tStepMs) >= TRACK_TIMEOUT_MS) {
+  if (uint32_t(s.ms - tStepMs) >=
+      TRACK_TIMEOUT_MS) {
 
     trackEnd("TIMEOUT", s);
 
@@ -718,7 +820,6 @@ void Controller::trackTick(const Sample &s) {
     return;
   }
 
-  // Deteksi arah encoder
   if (tDir == 0) {
 
     if (abs(s.count - tStartCount) >= 30) {
@@ -730,7 +831,8 @@ void Controller::trackTick(const Sample &s) {
     }
 
   } else if (
-      (s.count - tBest) * tDir >= TRACK_PROGRESS_COUNTS
+      (s.count - tBest) * tDir >=
+      TRACK_PROGRESS_COUNTS
   ) {
 
     tBest = s.count;
@@ -742,12 +844,13 @@ void Controller::trackTick(const Sample &s) {
   if (tDir == 0)
     moved = 0;
 
-  // Pengukuran laju setiap 100 ms
+  // Measure cruise speed every 100 ms
   if (uint32_t(s.ms - tWinMs) >= 100) {
 
     float rate =
         float(abs(s.count - tWinCount)) *
-        1000.0f / float(s.ms - tWinMs);
+        1000.0f /
+        float(s.ms - tWinMs);
 
     tWinMs = s.ms;
     tWinCount = s.count;
@@ -771,24 +874,28 @@ void Controller::trackTick(const Sample &s) {
     }
   }
 
-  // Deteksi benturan berdasarkan laju setiap 50 ms
+  // Legacy impact detection
   bool impact = false;
 
   if (uint32_t(s.ms - tFastMs) >= 50) {
 
     float rate50 =
-        float((s.count - tFastCount) *
-              (tDir ? tDir : 1)) *
-        1000.0f / float(s.ms - tFastMs);
+        float(
+            (s.count - tFastCount) *
+            (tDir ? tDir : 1)
+        ) *
+        1000.0f /
+        float(s.ms - tFastMs);
 
     tFastMs = s.ms;
     tFastCount = s.count;
 
     if (tDir != 0 &&
         moved >= 50 &&
-        rate50 > tCruise50)
+        rate50 > tCruise50) {
 
       tCruise50 = rate50;
+    }
 
     bool armed =
         d.trackStep == T_RIGHT &&
@@ -804,19 +911,23 @@ void Controller::trackTick(const Sample &s) {
     tLowWin = armed ? tLowWin + 1 : 0;
 
     float avg150 =
-        (tRates[0] + tRates[1] + tRates[2]) / 3.0f;
+        (tRates[0] +
+         tRates[1] +
+         tRates[2]) / 3.0f;
 
-    impact =
-        armed &&
-        ((tLowWin >= 3 &&
-          avg150 < TRACK_IMPACT_FRAC * tCruise50) ||
-         rate50 < TRACK_STOP_FRAC * tCruise50);
+    impact = armed && (
+        (tLowWin >= 3 &&
+         avg150 < TRACK_IMPACT_FRAC * tCruise50) ||
+
+        rate50 < TRACK_STOP_FRAC * tCruise50
+    );
   }
 
   uint32_t window =
-      moved >= MIN_TRACK_COUNTS / 4 ?
-      TRACK_STALL_MS :
-      TRACK_START_MS;
+      moved >= MIN_TRACK_COUNTS / 4
+
+      ? TRACK_STALL_MS
+      : TRACK_START_MS;
 
   const char *why = nullptr;
 
@@ -855,6 +966,7 @@ void Controller::trackTick(const Sample &s) {
       ++tBoost;
 
       tSeek += TRACK_BOOST_PWM;
+
       tBestMs = s.ms;
       tSlowSince = 0;
 
@@ -886,6 +998,10 @@ void Controller::trackTick(const Sample &s) {
   d.pwm = dir * tSeek;
 }
 
+// ============================================================================
+// FINISH TRACK MEASUREMENT
+// ============================================================================
+
 void Controller::finishTrack(
     const Sample &s,
     int tRight,
@@ -900,7 +1016,6 @@ void Controller::finishTrack(
     return;
   }
 
-  // Pastikan arah kiri dan kanan berlawanan
   if (abs(tMovedLeft) > 50 &&
       ((tMovedLeft > 0) == (sp > 0))) {
 
@@ -908,7 +1023,6 @@ void Controller::finishTrack(
     return;
   }
 
-  // Simpan panjang track hasil kalibrasi manual
   if (manual) {
 
     savedSpan = abs(sp);
@@ -924,19 +1038,37 @@ void Controller::finishTrack(
   d.trackRight = tRight;
 
   d.span = float(abs(sp));
+
   d.trackSign = sp > 0 ? 1 : -1;
 
   centerRaw =
       (double(tLeft) + double(tRight)) / 2.0;
 
-  d.referenced = d.trackOK = true;
+  d.referenced = true;
+  d.trackOK = true;
 
   posPrevOK = false;
 
   d.trackStep = T_IDLE;
+
   d.status = "TRACK OK";
 
   updatePosition(s);
+
+  // OPTIMIZED:
+  // Jangan langsung gerakkan cart setelah kalibrasi manual
+
+  if (manual) {
+
+    d.page = MENU;
+    d.menu = MODE_BAL;
+
+    d.pwm = 0;
+
+    d.status = "TRACK OK - START HOME";
+
+    return;
+  }
 
   startHome(s);
 }
@@ -958,6 +1090,7 @@ void Controller::captureTrackM(const Sample &s) {
     mLeft = s.count;
 
     d.step = 2;
+
     d.status = "GESER KE UJUNG KANAN";
 
     return;
@@ -966,15 +1099,16 @@ void Controller::captureTrackM(const Sample &s) {
   if (abs(s.count - mLeft) < MIN_TRACK_COUNTS) {
 
     d.status = "JARAK TERLALU PENDEK";
+
     return;
   }
 
   tLeft = mLeft;
+
   tMovedLeft = 0;
 
   d.step = 0;
 
-  // Simpan panjang lintasan, kemudian homing ke tengah
   finishTrack(s, s.count, true);
 }
 
@@ -987,6 +1121,7 @@ void Controller::enterSettle(const Sample &s) {
   brake();
 
   d.pwm = 0;
+
   d.page = SETTLING;
 
   settleSince = s.ms;
@@ -997,7 +1132,9 @@ void Controller::enterSettle(const Sample &s) {
 
 void Controller::startHome(const Sample &s) {
 
-  if (!d.referenced || !s.encOK || !s.timingOK) {
+  if (!d.referenced ||
+      !s.encOK ||
+      !s.timingOK) {
 
     fail("HOME NOT READY");
     return;
@@ -1009,9 +1146,17 @@ void Controller::startHome(const Sample &s) {
     return;
   }
 
+  if (!ALLOW_STALL_TRACK &&
+      fabsf(d.pos) > 90.0f) {
+
+    fail("GESER CART DARI UJUNG");
+    return;
+  }
+
   homeDir = d.pos > 0 ? -1 : 1;
 
-  homeSince = progressSince = s.ms;
+  homeSince = s.ms;
+  progressSince = s.ms;
 
   homeStartPos = d.pos;
   bestDistance = fabsf(d.pos);
@@ -1021,6 +1166,7 @@ void Controller::startHome(const Sample &s) {
   d.homeProgress = 0;
 
   d.page = HOMING;
+
   d.status = "KE TENGAH";
 
   if (fabsf(d.pos) <= HOME_TOL_PCT)
@@ -1029,7 +1175,9 @@ void Controller::startHome(const Sample &s) {
 
 void Controller::homeTick(const Sample &s) {
 
-  if (!s.encOK || !d.referenced || !s.timingOK) {
+  if (!s.encOK ||
+      !d.referenced ||
+      !s.timingOK) {
 
     fail("HOME SENSOR/TIME", true);
     return;
@@ -1041,7 +1189,8 @@ void Controller::homeTick(const Sample &s) {
     return;
   }
 
-  if (uint32_t(s.ms - homeSince) >= HOME_TIMEOUT_MS) {
+  if (uint32_t(s.ms - homeSince) >=
+      HOME_TIMEOUT_MS) {
 
     fail("HOME TIMEOUT", true);
     return;
@@ -1049,8 +1198,11 @@ void Controller::homeTick(const Sample &s) {
 
   float distance = fabsf(d.pos);
 
-  if ((d.pos - homeStartPos) * homeDir < -HOME_WRONG_PCT ||
-      distance > bestDistance + HOME_WRONG_PCT) {
+  if ((d.pos - homeStartPos) * homeDir <
+      -HOME_WRONG_PCT ||
+
+      distance > bestDistance +
+      HOME_WRONG_PCT) {
 
     fail("HOME WRONG DIR", true);
     return;
@@ -1063,39 +1215,52 @@ void Controller::homeTick(const Sample &s) {
     return;
   }
 
-  bestDistance = fminf(bestDistance, distance);
+  bestDistance = fminf(
+      bestDistance,
+      distance
+  );
 
   d.homeProgress = fclamp(
+
       100.0f *
-      (1.0f - distance /
+      (1.0f -
+       distance /
        fmaxf(fabsf(homeStartPos), 1.0f)),
+
       0.0f,
       100.0f
   );
 
   if (double(s.count - homeProgressCount) *
-      d.trackSign * homeDir >= HOME_PROGRESS_COUNTS) {
+      d.trackSign *
+      homeDir >= HOME_PROGRESS_COUNTS) {
 
     progressSince = s.ms;
+
     homeProgressCount = s.count;
   }
 
-  if (uint32_t(s.ms - progressSince) >= HOME_STALL_MS) {
+  if (uint32_t(s.ms - progressSince) >=
+      HOME_STALL_MS) {
 
     fail("HOME NO MOTION", true);
     return;
   }
 
   float frac = fclamp(
+
       (distance - HOME_SLOW_PCT) /
       (100.0f - HOME_SLOW_PCT),
+
       0.0f,
       1.0f
   );
 
   d.pwm = homeDir * int(lroundf(
+
       HOME_PWM_SLOW +
-      (HOME_PWM_FAST - HOME_PWM_SLOW) * frac
+      (HOME_PWM_FAST - HOME_PWM_SLOW) *
+      frac
   ));
 }
 
@@ -1108,6 +1273,7 @@ void Controller::settleTick(const Sample &s) {
       s.limitR) {
 
     fail("HOME SETTLE ERR", true);
+
     return;
   }
 
@@ -1115,6 +1281,7 @@ void Controller::settleTick(const Sample &s) {
       HOME_SETTLE_TIMEOUT_MS) {
 
     fail("HOME NOT SETTLED");
+
     return;
   }
 
@@ -1123,6 +1290,7 @@ void Controller::settleTick(const Sample &s) {
     if (!settleQuiet) {
 
       settleQuiet = true;
+
       settleQuietSince = s.ms;
     }
 
@@ -1134,6 +1302,7 @@ void Controller::settleTick(const Sample &s) {
       if (fabsf(d.pos) > START_POS_PCT) {
 
         fail("MOVE CART CENTER");
+
         return;
       }
 
@@ -1142,14 +1311,15 @@ void Controller::settleTick(const Sample &s) {
         d.page = MENU;
         d.menu = MODE_BAL;
 
-        d.status =
-            d.spanUsed ?
-            "TRACK OK (SPAN)" :
-            "TRACK OK";
+        d.status = d.spanUsed
+
+            ? "TRACK OK (SPAN)"
+            : "TRACK OK";
 
       } else {
 
         d.page = LIVE;
+
         d.status = "HOME OK";
       }
     }
@@ -1161,7 +1331,7 @@ void Controller::settleTick(const Sample &s) {
 }
 
 // ============================================================================
-// CASCADE PID - OUTER POSITION CONTROL
+// OUTER LOOP - POSITION CONTROL
 // ============================================================================
 
 float Controller::positionTilt(
@@ -1169,37 +1339,47 @@ float Controller::positionTilt(
     bool catching
 ) {
 
-  float maxTilt =
-      catching ?
-      fmaxf(P.posMaxTilt, SW_CATCH_TILT) :
-      P.posMaxTilt;
+  float maxTilt = catching
 
-  float rate =
-      catching ?
-      fmaxf(P.posTiltRate, SW_CATCH_RATE) :
-      P.posTiltRate;
+      ? fmaxf(P.posMaxTilt, SW_CATCH_TILT)
+      : P.posMaxTilt;
 
-  // Redaman tambahan ketika kecepatan cart tinggi
-  float vx =
-      fabsf(d.vel) > POS_KD_BOOST_DB ?
-      (d.vel > 0 ?
-       d.vel - POS_KD_BOOST_DB :
-       d.vel + POS_KD_BOOST_DB) :
-      0.0f;
+  float rate = catching
+
+      ? fmaxf(P.posTiltRate, SW_CATCH_RATE)
+      : P.posTiltRate;
+
+  // Additional damping during fast cart movement
+  float vx = fabsf(d.vel) > POS_KD_BOOST_DB
+
+      ? (d.vel > 0
+          ? d.vel - POS_KD_BOOST_DB
+          : d.vel + POS_KD_BOOST_DB)
+
+      : 0.0f;
 
   float desired = fclamp(
+
       P.posKp * (0.0f - d.pos) -
       P.posKd * d.vel -
       POS_KD_BOOST * vx,
+
       -maxTilt,
       maxTilt
   );
 
-  float step =
-      rate * fminf(dt, SAMPLE_MS * 0.001f);
+  float step = rate * fminf(
+      dt,
+      SAMPLE_MS * 0.001f
+  );
 
-  return tiltState +
-         fclamp(desired - tiltState, -step, step);
+  return tiltState + fclamp(
+
+      desired - tiltState,
+
+      -step,
+      step
+  );
 }
 
 // ============================================================================
@@ -1214,17 +1394,20 @@ void Controller::updateTrim(
   if (P.posKi <= 0.0f)
     return;
 
-  // Jangan belajar ketika baru menangkap Swing
   if (catching) {
 
     obsInit = false;
+
     return;
   }
 
-  // Konversi kecepatan %/s menjadi m/s
+  // Convert normalized cart velocity to m/s
   float v = d.vel * TRACK_MM * 5e-6f;
 
-  float a1 = lpfA(TRIM_OBS_LPF_HZ, dt);
+  float a1 = lpfA(
+      TRIM_OBS_LPF_HZ,
+      dt
+  );
 
   if (!obsInit) {
 
@@ -1244,15 +1427,18 @@ void Controller::updateTrim(
 
   float acc = (obsV - vPrev) / dt;
 
-  // Estimasi kesalahan nol sudut
   float off = fclamp(
-      obsTh - atanf(acc / GRAVITY) / DEG2RAD,
+
+      obsTh -
+      atanf(acc / GRAVITY) / DEG2RAD,
+
       -TRIM_MAX,
       TRIM_MAX
   );
 
   bool fast =
-      uint32_t(nowMs - balStartMs) < TRIM_FAST_MS;
+      uint32_t(nowMs - balStartMs) <
+      TRIM_FAST_MS;
 
   bool quiet =
       fabsf(d.vel) < TRIM_QUIET_VEL &&
@@ -1264,8 +1450,8 @@ void Controller::updateTrim(
 
   if (!quiet &&
       !(fast &&
-        fabsf(est.omega) < 2.0f * TRIM_QUIET_DPS))
-
+        fabsf(est.omega) <
+        2.0f * TRIM_QUIET_DPS))
     return;
 
   if (quiet && !quietOn) {
@@ -1274,33 +1460,41 @@ void Controller::updateTrim(
     quietSince = nowMs;
   }
 
-  // Adaptasi offset sudut
   trimObs += lpfA(
-      fast ? TRIM_OBS_ADAPT_HZ : TRIM_OBS_SLOW_HZ,
+
+      fast
+          ? TRIM_OBS_ADAPT_HZ
+          : TRIM_OBS_SLOW_HZ,
+
       dt
+
   ) * (off - trimObs);
 
-  // Integral posisi
   if (fast ||
       (fabsf(d.pos) < TRIM_INT_POS &&
        fabsf(d.vel) < TRIM_INT_VEL)) {
 
     trimInt = fclamp(
-        trimInt - P.posKi * d.pos * dt,
+
+        trimInt -
+        P.posKi * d.pos * dt,
+
         -TRIM_MAX,
         TRIM_MAX
     );
   }
 
   trim = fclamp(
+
       trimObs + trimInt,
+
       -TRIM_MAX,
       TRIM_MAX
   );
 
-  // Simpan hasil trim terakhir ketika kondisi tenang
   if (quietOn &&
-      uint32_t(nowMs - quietSince) >= TRIM_GOOD_MS) {
+      uint32_t(nowMs - quietSince) >=
+      TRIM_GOOD_MS) {
 
     goodObs = trimObs;
     goodInt = trimInt;
@@ -1313,7 +1507,9 @@ void Controller::keepGoodTrim() {
   trimInt = goodInt;
 
   trim = fclamp(
+
       trimObs + trimInt,
+
       -TRIM_MAX,
       TRIM_MAX
   );
@@ -1322,7 +1518,7 @@ void Controller::keepGoodTrim() {
 }
 
 // ============================================================================
-// PRBS - SYSTEM IDENTIFICATION
+// PRBS EXCITATION
 // ============================================================================
 
 int Controller::excitation(uint32_t ms) {
@@ -1330,6 +1526,7 @@ int Controller::excitation(uint32_t ms) {
   if (P.excPwm < 0.5f) {
 
     excVal = 0;
+
     return 0;
   }
 
@@ -1337,20 +1534,24 @@ int Controller::excitation(uint32_t ms) {
 
     excNext = ms + EXC_BIT_MS;
 
-    uint16_t bit =
-        ((lfsr >> 0) ^
-         (lfsr >> 2) ^
-         (lfsr >> 3) ^
-         (lfsr >> 5)) & 1u;
+    uint16_t bit = (
+
+        (lfsr >> 0) ^
+        (lfsr >> 2) ^
+        (lfsr >> 3) ^
+        (lfsr >> 5)
+
+    ) & 1u;
 
     lfsr = uint16_t(
-        (lfsr >> 1) | (bit << 15)
+        (lfsr >> 1) |
+        (bit << 15)
     );
 
-    excVal =
-        (lfsr & 1u) ?
-        int(P.excPwm) :
-        -int(P.excPwm);
+    excVal = (lfsr & 1u)
+
+        ? int(P.excPwm)
+        : -int(P.excPwm);
   }
 
   return excVal;
@@ -1373,11 +1574,12 @@ void Controller::startBalance(const Sample &s) {
   balStartMs = s.ms;
 
   d.page = BALANCING;
+
   d.status = "RUNNING";
 }
 
 // ============================================================================
-// SWING RECOVERY
+// SWING RECOVERY - OPTIMIZED
 // ============================================================================
 
 bool Controller::swingRecover(
@@ -1388,8 +1590,24 @@ bool Controller::swingRecover(
   if (d.menu != MODE_SWING)
     return false;
 
-  if (d.page == BALANCING)
+  if (d.page == BALANCING) {
+
     keepGoodTrim();
+
+    if (!swCatching) {
+
+      swStartMs = s.ms;
+      d.swAttempts = 0;
+    }
+  }
+
+  // Limit recovery attempts
+  if (d.swAttempts >= SW_MAX_RETRIES) {
+
+    fail("SWING RETRY LIMIT");
+
+    return true;
+  }
 
   ++d.swAttempts;
 
@@ -1397,8 +1615,10 @@ bool Controller::swingRecover(
 
   d.rPos = d.pos;
 
-  d.rTheta =
-      est.tracking ? est.theta : NAN;
+  d.rTheta = est.tracking
+
+      ? est.theta
+      : NAN;
 
   swCatching = false;
   capturedMs = 0;
@@ -1407,11 +1627,17 @@ bool Controller::swingRecover(
 
   integral = 0;
   tiltState = 0;
+
   d.angleTarget = 0;
+
   fricLP = 0;
 
   d.page = SWINGING;
+
   swPhaseMs = s.ms;
+
+  // Cart masih cukup dekat center:
+  // langsung kembali ke energy pumping
 
   if (est.tracking &&
       fabsf(d.pos) <= SW_CAPTURE_POS + 5.0f &&
@@ -1420,6 +1646,7 @@ bool Controller::swingRecover(
     d.swPhase = SW_PUMP;
 
     swReachedTop = false;
+
     eHold = -1.0f;
 
     d.status = "SWING ULANG";
@@ -1430,9 +1657,12 @@ bool Controller::swingRecover(
 
     recStartMs = s.ms;
 
-    recArrived = recQuiet = false;
+    recArrived = false;
+    recQuiet = false;
 
     recDir = 0;
+
+    recBestDistance = fabsf(d.pos);
 
     d.status = "PULIH: REM";
   }
@@ -1442,48 +1672,98 @@ bool Controller::swingRecover(
 
 void Controller::recoverTick(const Sample &s) {
 
+  // Prevent recovery logic from running in wrong phase
+  if (d.page != SWINGING ||
+      d.swPhase != SW_REC)
+    return;
+
+  if (!s.encOK ||
+      !d.referenced ||
+      !s.timingOK ||
+      s.limitL ||
+      s.limitR) {
+
+    fail("REC SENSOR/LIMIT", true);
+
+    return;
+  }
+
+  if (fabsf(d.pos) >= EDGE_HARD_PCT ||
+      edgeRisk(EDGE_HARD_PCT)) {
+
+    fail("REC EDGE RISK", true);
+
+    return;
+  }
+
   uint32_t el = s.ms - recStartMs;
 
   if (el >= SW_REC_TIMEOUT_MS) {
 
     fail("SWING PULIH GAGAL");
+
     return;
   }
 
   d.pwm = 0;
   d.rawPWM = 0;
 
-  // Rem terlebih dahulu
+  // Brake before recovery movement
   if (el < SW_REC_BRAKE_MS) {
 
     d.status = "PULIH: REM";
+
     return;
   }
 
-  // Bawa cart menuju tengah
   if (!recArrived) {
 
-    if (recDir == 0)
+    if (recDir == 0) {
+
       recDir = d.pos > 0 ? -1 : 1;
+
+      recBestDistance = fabsf(d.pos);
+    }
+
+    // OPTIMIZED - Detect wrong movement direction
+    if (fabsf(d.pos) >
+        recBestDistance + HOME_WRONG_PCT) {
+
+      fail("REC WRONG DIR", true);
+
+      return;
+    }
+
+    recBestDistance = fminf(
+
+        recBestDistance,
+
+        fabsf(d.pos)
+    );
 
     if (fabsf(d.pos) <= SW_REC_TOL_PCT ||
         d.pos * recDir >= 0) {
 
       recArrived = true;
+
       recArriveMs = s.ms;
 
     } else {
 
       float frac = fclamp(
+
           (fabsf(d.pos) - HOME_SLOW_PCT) /
           (100.0f - HOME_SLOW_PCT),
+
           0.0f,
           1.0f
       );
 
       d.pwm = recDir * int(lroundf(
+
           HOME_PWM_SLOW +
-          (HOME_PWM_FAST - HOME_PWM_SLOW) * frac
+          (HOME_PWM_FAST - HOME_PWM_SLOW) *
+          frac
       ));
 
       d.status = "PULIH: KE TENGAH";
@@ -1494,7 +1774,6 @@ void Controller::recoverTick(const Sample &s) {
     }
   }
 
-  // Tunggu hingga cart cukup tenang
   d.status = "PULIH: TUNGGU DIAM";
 
   if (fabsf(d.vel) <= 15.0f) {
@@ -1502,6 +1781,7 @@ void Controller::recoverTick(const Sample &s) {
     if (!recQuiet) {
 
       recQuiet = true;
+
       recQuietSince = s.ms;
     }
 
@@ -1512,60 +1792,78 @@ void Controller::recoverTick(const Sample &s) {
 
   bool settled =
       recQuiet &&
-      uint32_t(s.ms - recQuietSince) >= SW_REC_QUIET_MS;
+      uint32_t(s.ms - recQuietSince) >=
+      SW_REC_QUIET_MS;
 
-  if (settled ||
+  if (!settled &&
       uint32_t(s.ms - recArriveMs) >=
       SW_REC_SETTLE_MAX_MS) {
+
+    fail("REC NOT SETTLED");
+
+    return;
+  }
+
+  if (settled) {
 
     bool swingingNow =
         est.tracking &&
         energyOf(est.theta, est.omega) >
         -1.0f + SW_KICK_EXIT_E;
 
-    d.swPhase =
-        swingingNow ? SW_PUMP : SW_KICK;
+    d.swPhase = swingingNow
+
+        ? SW_PUMP
+        : SW_KICK;
 
     swPhaseMs = s.ms;
 
     swReachedTop = false;
 
     eHold = -1.0f;
+
     fricLP = 0;
 
     stallTracking = false;
 
-    d.status =
-        swingingNow ?
-        "SWING ULANG" :
-        "SWING KICK";
+    d.status = swingingNow
+
+        ? "SWING ULANG"
+        : "SWING KICK";
   }
 }
 
 // ============================================================================
-// BALANCE - INNER ANGLE PID
+// INNER LOOP - CASCADE PID BALANCE
+// OPTIMIZED FLOAT OUTPUT
 // ============================================================================
 
 void Controller::balanceTick(const Sample &s) {
 
+  // Encoder safety
   if (!s.encOK || !d.referenced) {
 
     fail("ENC/REF FAULT", true);
+
     return;
   }
 
+  // Control timing safety
   if (!s.timingOK) {
 
     fail("TIMING FAULT");
+
     return;
   }
 
   if (s.limitL || s.limitR) {
 
     fail("LIMIT SWITCH", true);
+
     return;
   }
 
+  // Angle sensor loss
   if (!est.tracking) {
 
     if (!swingRecover(s, "ANGLE LOST"))
@@ -1574,9 +1872,10 @@ void Controller::balanceTick(const Sample &s) {
     return;
   }
 
-  // Proteksi sudut pendulum
+  // Angle protection
   if ((est.rawOK &&
        fabsf(est.raw) >= ANGLE_LIMIT) ||
+
       fabsf(est.theta) >= ANGLE_LIMIT) {
 
     if (!swingRecover(s, "ANGLE LIMIT"))
@@ -1586,14 +1885,15 @@ void Controller::balanceTick(const Sample &s) {
   }
 
   if (swCatching &&
-      uint32_t(s.ms - capturedMs) > SW_RETRY_WINDOW_MS) {
+      uint32_t(s.ms - capturedMs) >
+      SW_RETRY_WINDOW_MS) {
 
     swCatching = false;
 
     d.status = "SWING UP OK";
   }
 
-  // Proteksi posisi cart
+  // Cart position safety
   if (d.pos <= -BALANCE_LIMIT_PCT) {
 
     if (!swingRecover(s, "LEFT LIMIT"))
@@ -1610,7 +1910,9 @@ void Controller::balanceTick(const Sample &s) {
     return;
   }
 
-  if (const char *risk = edgeRisk(BALANCE_LIMIT_PCT)) {
+  // Predictive edge protection
+  if (const char *risk =
+      edgeRisk(BALANCE_LIMIT_PCT)) {
 
     if (!swingRecover(s, risk))
       fail(risk);
@@ -1618,58 +1920,86 @@ void Controller::balanceTick(const Sample &s) {
     return;
   }
 
+  // Swing capture stabilization
   bool catching =
       d.menu == MODE_SWING &&
       capturedMs != 0 &&
-      uint32_t(s.ms - capturedMs) < SW_CATCH_MS;
+      uint32_t(s.ms - capturedMs) <
+      SW_CATCH_MS;
 
-  // Outer loop posisi
-  tiltState = positionTilt(s.dt, catching);
+  // ==========================================================
+  // OUTER POSITION LOOP
+  // ==========================================================
 
-  // Automatic trim
-  updateTrim(s.dt, catching);
+  tiltState = positionTilt(
+      s.dt,
+      catching
+  );
+
+  updateTrim(
+      s.dt,
+      catching
+  );
 
   d.angleTarget = tiltState + trim;
+
   d.trim = trim;
+
+  // ==========================================================
+  // INNER ANGLE PID
+  // ==========================================================
 
   float error = est.theta - d.angleTarget;
 
-  // KD sementara setelah Swing Capture
   float kd = P.kd;
 
-  int32_t capLeft = int32_t(capUntil - s.ms);
+  // Temporary derivative boost after swing capture
+  int32_t capLeft =
+      int32_t(capUntil - s.ms);
 
-  if (capLeft > 0 && P.swCapKd > P.kd) {
+  if (capLeft > 0 &&
+      P.swCapKd > P.kd) {
 
-    kd += (P.swCapKd - P.kd) *
-          float(capLeft) / float(SW_CAP_BLEND_MS);
+    kd +=
+        (P.swCapKd - P.kd) *
+        float(capLeft) /
+        float(SW_CAP_BLEND_MS);
   }
 
-  // Proportional dan Derivative
+  // Proportional
   float p = P.kp * error;
+
+  // Derivative
   float deriv = kd * est.omega;
 
-  // Integral dengan anti-windup
+  // Integral candidate
   float cand = fclamp(
+
       integral + error * s.dt,
+
       -INTEGRAL_LIMIT,
       INTEGRAL_LIMIT
   );
 
   float prop = p + P.ki * cand + deriv;
 
-  if (P.ki > 0 &&
-      (fabsf(prop) <= PWM_LIMIT ||
-       (prop > PWM_LIMIT && error < 0) ||
-       (prop < -PWM_LIMIT && error > 0))) {
+  // Anti-windup
+  if (P.ki > 0 && (
+
+      fabsf(prop) <= PWM_LIMIT ||
+
+      (prop > PWM_LIMIT && error < 0) ||
+
+      (prop < -PWM_LIMIT && error > 0)
+
+  )) {
 
     integral = cand;
   }
 
-  // PRBS excitation
+  // Optional system identification excitation
   d.exc = excitation(s.ms);
 
-  // Total output PID
   float u =
       p +
       P.ki * integral +
@@ -1678,143 +2008,213 @@ void Controller::balanceTick(const Sample &s) {
 
   d.rawPWM = u;
 
-  // Kompensasi gesekan dan pembatasan PWM
+  // ==========================================================
+  // FRICTION COMPENSATION
+  // ==========================================================
+
   float out = fclamp(
+
       frictionComp(u, s.dt),
+
       -float(PWM_LIMIT),
       float(PWM_LIMIT)
   );
 
+  // Validate output
+  if (!isfinite(out)) {
+
+    fail("PID NONFINITE");
+
+    return;
+  }
+
+  // ==========================================================
+  // OPTIMIZED - FULL FLOAT PRECISION
+  // ==========================================================
+
+  precisePwm = out;
+
+  preciseValid = true;
+
+  // Integer PWM retained for legacy telemetry and diagnostics
   d.pwm = int(lroundf(out));
 
   stallCheck(s, "MOTOR/ENC STALL");
 }
 
 // ============================================================================
-// START SWING UP
+// START SWING
 // ============================================================================
 
 void Controller::startSwing(const Sample &s) {
 
   resetControl();
 
-  swStartMs = swPhaseMs = s.ms;
+  swStartMs = s.ms;
+  swPhaseMs = s.ms;
+
+  if (!est.tracking)
+    blindSince = s.ms;
 
   d.swPhase = SW_KICK;
 
   eHold = -1.0f;
+
   swReachedTop = false;
 
   d.swMaxE = -1.0f;
 
   swCatching = false;
+
   capturedMs = 0;
+
   lastSwingU = 0;
 
   d.swAttempts = 0;
+
   d.swRetryWhy = nullptr;
 
   d.page = SWINGING;
+
   d.status = "SWING KICK";
 }
 
 // ============================================================================
-// ENERGY-BASED SWING UP
+// ENERGY-BASED SWING UP - OPTIMIZED
 // ============================================================================
 
 void Controller::swingTick(const Sample &s) {
 
-  if (!map.ok) {
+  // ==========================================================
+  // GENERAL SWING SAFETY
+  // ==========================================================
 
-    fail("ANGLE MAP BAD");
+  if (uint32_t(s.ms - swStartMs) >=
+      SW_TOTAL_TIMEOUT_MS) {
+
+    fail("SWING TIMEOUT");
+
+    return;
+  }
+
+  if (fabsf(d.pos) >= EDGE_HARD_PCT) {
+
+    fail("SWING HARD EDGE", true);
+
+    return;
+  }
+
+  if (!map.swingOK) {
+
+    fail("SWING MAP BAD");
+
     return;
   }
 
   if (!s.encOK || !d.referenced) {
 
     fail("ENC/REF FAULT", true);
+
     return;
   }
 
   if (!s.timingOK) {
 
     fail("TIMING FAULT");
+
     return;
   }
 
   if (s.limitL || s.limitR) {
 
     fail("LIMIT SWITCH", true);
+
     return;
   }
 
-  // Proteksi kehilangan pembacaan sudut
+  // ==========================================================
+  // ANGLE SENSOR LOSS TIMEOUT
+  // ==========================================================
+
   if (!est.tracking) {
 
     uint32_t since =
-        int32_t(blindSince - swStartMs) > 0 ?
-        blindSince :
-        swStartMs;
+        int32_t(blindSince - swStartMs) > 0
 
-    if (uint32_t(s.ms - since) >= SW_NOANGLE_MS) {
+        ? blindSince
+        : swStartMs;
+
+    if (uint32_t(s.ms - since) >=
+        SW_NOANGLE_MS) {
 
       fail("SUDUT TAK TERBACA");
+
       return;
     }
   }
 
-  // Jalankan fase recovery
+  // ==========================================================
+  // RECOVERY PHASE
+  // ==========================================================
+
   if (d.swPhase == SW_REC) {
 
     recoverTick(s);
+
     return;
   }
 
-  // Proteksi posisi Swing
+  // ==========================================================
+  // CART LIMIT PROTECTION
+  // ==========================================================
+
   if (fabsf(d.pos) >= P.swLimitPct) {
 
     swingRecover(
-        s,
-        d.pos < 0 ?
-        "SWING LEFT LIMIT" :
-        "SWING RIGHT LIMIT"
-    );
 
-    recoverTick(s);
+        s,
+
+        d.pos < 0
+
+            ? "SWING LEFT LIMIT"
+            : "SWING RIGHT LIMIT"
+    );
 
     return;
   }
 
-  if (const char *risk = edgeRisk(P.swLimitPct)) {
+  if (const char *risk =
+      edgeRisk(P.swLimitPct)) {
 
     swingRecover(s, risk);
 
-    recoverTick(s);
-
     return;
   }
 
-  // Proteksi kecepatan sudut
+  // Pendulum overspeed protection
   if (est.tracking &&
       fabsf(est.omega) > SW_MAX_DPS) {
 
-    swingRecover(s, "SWING OVERSPEED");
-
-    recoverTick(s);
+    fail("SWING OVERSPEED");
 
     return;
   }
 
-  // ==========================================================================
+  // ==========================================================
   // SWING CAPTURE
-  // ==========================================================================
+  // ==========================================================
 
   if (est.tracking &&
       est.rawOK &&
+
       fabsf(est.theta) <= P.swCapDeg &&
+
       fabsf(est.raw) <= P.swCapDeg + 3.0f &&
+
       fabsf(est.omega) <= P.swCapDps &&
+
       fabsf(d.pos) <= SW_CAPTURE_POS &&
+
       fabsf(d.vel) <= SW_CAPTURE_VEL) {
 
     integral = 0;
@@ -1822,6 +2222,7 @@ void Controller::swingTick(const Sample &s) {
     stallTracking = false;
 
     d.angleTarget = 0;
+
     tiltState = 0;
 
     d.swPhase = SW_NONE;
@@ -1839,6 +2240,7 @@ void Controller::swingTick(const Sample &s) {
     obsInit = false;
 
     d.page = BALANCING;
+
     d.status = "SWING CAPTURED";
 
     balanceTick(s);
@@ -1846,43 +2248,52 @@ void Controller::swingTick(const Sample &s) {
     return;
   }
 
+  // Natural angular frequency
   float w0 = sqrtf(GRAVITY / P.swL);
 
   float u = 0;
 
-  // ==========================================================================
-  // SWING KICK - NATURAL FREQUENCY
-  // ==========================================================================
+  // ==========================================================
+  // SWING KICK
+  // ==========================================================
 
   if (d.swPhase == SW_KICK) {
 
-    // Periode alami pendulum dalam milidetik
     float T0 = 6.2831853f / w0 * 1000.0f;
 
     float el = float(s.ms - swPhaseMs);
 
-    int k =
-        el < 0.25f * T0 ?
-        0 :
-        1 + int(
+    int k = el < 0.25f * T0
+
+        ? 0
+
+        : 1 + int(
+
             (el - 0.25f * T0) /
             (0.5f * T0)
         );
 
-    u = ((k & 1) ? -1.0f : 1.0f) *
-        P.swKickPwm;
+    u = ((k & 1)
+
+        ? -1.0f
+        : 1.0f
+
+    ) * P.swKickPwm;
 
     d.status = "SWING KICK";
 
     bool big =
         est.tracking &&
+
         energyOf(est.theta, est.omega) >
         -1.0f + SW_KICK_EXIT_E;
 
     if (big ||
-        (k >= SW_KICK_HALVES && est.tracking)) {
+        (k >= SW_KICK_HALVES &&
+         est.tracking)) {
 
       d.swPhase = SW_PUMP;
+
       swPhaseMs = s.ms;
 
     } else if (k >= SW_KICK_HALVES) {
@@ -1892,19 +2303,19 @@ void Controller::swingTick(const Sample &s) {
 
   } else {
 
-    // ========================================================================
-    // ENERGY PUMP
-    // ========================================================================
+    // ========================================================
+    // ENERGY PUMPING
+    // ========================================================
 
     if (est.tracking) {
 
       float Elive =
           energyOf(est.theta, est.omega);
 
-      // Gunakan energi terakhir dari bagian atas
       if (fabsf(est.theta) < SW_EHOLD_DEG) {
 
         eHold = Elive;
+
         swReachedTop = true;
 
       } else if (!swReachedTop) {
@@ -1916,31 +2327,36 @@ void Controller::swingTick(const Sample &s) {
 
       float dE = E - P.swEref;
 
-      float sn = sinf(est.theta * DEG2RAD);
+      float sn = sinf(
+          est.theta * DEG2RAD
+      );
 
       if (E > d.swMaxE)
         d.swMaxE = E;
 
-      // Energy-based velocity control
+      // Original energy-based swing law
       u = P.swKe * dE * sn;
 
       if (fabsf(dE) > 0.01f &&
           fabsf(sn) > 0.15f &&
           fabsf(u) < P.swPumpMin) {
 
-        u = u < 0 ?
-            -P.swPumpMin :
-            P.swPumpMin;
+        u = u < 0
+
+            ? -P.swPumpMin
+            : P.swPumpMin;
       }
 
-      d.status =
-          dE < 0 ?
-          "SWING PUMP" :
-          "SWING NEAR TOP";
+      d.status = dE < 0
+
+          ? "SWING PUMP"
+          : "SWING NEAR TOP";
 
     } else {
 
-      // Sektor buta potensiometer
+      // Blind sector:
+      // Pendulum energy unavailable, pull cart toward center
+
       u = 0;
 
       d.status = "SWING BLIND";
@@ -1949,6 +2365,7 @@ void Controller::swingTick(const Sample &s) {
           SW_BLIND_RESTART_MS) {
 
         d.swPhase = SW_KICK;
+
         swPhaseMs = s.ms;
       }
     }
@@ -1957,24 +2374,34 @@ void Controller::swingTick(const Sample &s) {
   if (est.tracking)
     lastSwingU = u;
 
-  // Tarik cart menuju tengah
-  u += -P.swKx * d.pos -
-       P.swKv * d.vel;
+  // ==========================================================
+  // CART CENTERING CONTROL
+  // ==========================================================
 
-  // ==========================================================================
-  // SWING SOFT LIMIT
-  // ==========================================================================
+  u +=
 
+      -P.swKx * d.pos
+
+      -P.swKv * d.vel;
+
+  // Predict cart position 150 ms ahead
   float pPred = d.pos + d.vel * 0.15f;
 
   float hardSoft = P.swLimitPct - 5.0f;
 
+  // Gradually reduce outward motor command
   if (u * pPred > 0 &&
       fabsf(pPred) > P.swSoftPct) {
 
     u *= fclamp(
+
         (hardSoft - fabsf(pPred)) /
-        fmaxf(hardSoft - P.swSoftPct, 1.0f),
+
+        fmaxf(
+            hardSoft - P.swSoftPct,
+            1.0f
+        ),
+
         0.0f,
         1.0f
     );
@@ -1982,11 +2409,38 @@ void Controller::swingTick(const Sample &s) {
 
   d.rawPWM = u;
 
+  // ==========================================================
+  // SWING MOTOR OUTPUT
+  // ==========================================================
+
   float out = fclamp(
+
       frictionComp(u, s.dt),
+
       -P.swPwmMax,
       P.swPwmMax
   );
+
+  if (!isfinite(out)) {
+
+    fail("SWING NONFINITE");
+
+    return;
+  }
+
+  // OPTIMIZED:
+  // Friction compensation must obey soft edge protection
+
+  if (out * pPred > 0 &&
+      fabsf(pPred) >= hardSoft) {
+
+    out = 0;
+  }
+
+  // Preserve float precision
+  precisePwm = out;
+
+  preciseValid = true;
 
   d.pwm = int(lroundf(out));
 
@@ -1994,7 +2448,7 @@ void Controller::swingTick(const Sample &s) {
 }
 
 // ============================================================================
-// COMMAND HANDLER
+// SERIAL COMMAND MODE SELECTION
 // ============================================================================
 
 void Controller::go(
@@ -2007,6 +2461,7 @@ void Controller::go(
       d.page == SAVING) {
 
     d.status = "STOP DULU";
+
     return;
   }
 
@@ -2015,17 +2470,29 @@ void Controller::go(
   if (cmd == 'M') {
 
     d.page = MENU;
+
     d.status = "SELECT MODE";
 
     return;
   }
 
-  d.menu =
-      cmd == 'C' ? MODE_CAL :
-      cmd == 'W' ? MODE_SWING :
-      cmd == 'T' ? MODE_TRACK :
-      cmd == 'K' ? MODE_TRACKM :
-                   MODE_BAL;
+  d.menu = cmd == 'C'
+
+      ? MODE_CAL
+
+      : cmd == 'W'
+
+          ? MODE_SWING
+
+          : cmd == 'T'
+
+              ? MODE_TRACK
+
+              : cmd == 'K'
+
+                  ? MODE_TRACKM
+
+                  : MODE_BAL;
 
   d.page = MENU;
 
@@ -2033,7 +2500,7 @@ void Controller::go(
 }
 
 // ============================================================================
-// MAIN CONTROLLER STATE MACHINE
+// MAIN CONTROL STATE MACHINE
 // ============================================================================
 
 void Controller::tick(
@@ -2045,6 +2512,10 @@ void Controller::tick(
 
   lastPwm = d.pwm;
 
+  // Reset precision output every control cycle
+  preciseValid = false;
+  precisePwm = 0;
+
   d.pwm = 0;
   d.rawPWM = 0;
   d.exc = 0;
@@ -2054,17 +2525,40 @@ void Controller::tick(
 
   updateSensors(s);
 
-  // STOP
+  // STOP receives priority
   if (cmd == 'S') {
 
     stop();
+
     return;
   }
 
-  // Hapus panjang lintasan yang tersimpan
+  // Real-time timing fault protection
+  if (motionPage() && !s.timingOK) {
+
+    fail("TIMING FAULT");
+
+    return;
+  }
+
+  // Global hard edge protection
+  if ((d.page == BALANCING ||
+       d.page == SWINGING) &&
+
+      d.referenced &&
+
+      fabsf(d.pos) >= EDGE_HARD_PCT) {
+
+    fail("HARD EDGE", true);
+
+    return;
+  }
+
+  // Clear stored track span
   if (cmd == 'X') {
 
-    if (motionPage() || d.page == SETTLING) {
+    if (motionPage() ||
+        d.page == SETTLING) {
 
       d.status = "STOP DULU";
 
@@ -2082,7 +2576,7 @@ void Controller::tick(
     return;
   }
 
-  // Perintah pemilihan mode
+  // Serial mode commands
   if (cmd == 'B' ||
       cmd == 'W' ||
       cmd == 'T' ||
@@ -2095,7 +2589,7 @@ void Controller::tick(
 
   updateReady(s);
 
-  // Navigasi menu
+  // Menu navigation
   if (cmd == 'N' && d.page == MENU) {
 
     d.menu = (d.menu + 1) % MODE_COUNT;
@@ -2103,7 +2597,7 @@ void Controller::tick(
     d.status = "SELECT MODE";
   }
 
-  // START
+  // START button / command
   if (cmd == 'A') {
 
     switch (d.page) {
@@ -2130,6 +2624,7 @@ void Controller::tick(
 
         if (forceTrack || !d.trackOK)
           startTrack(s);
+
         else
           startHome(s);
 
@@ -2144,18 +2639,30 @@ void Controller::tick(
           return;
         }
 
-        if (!d.trackOK || !d.referenced) {
+        if (!d.trackOK ||
+            !d.referenced) {
 
           forceTrack = false;
 
-          d.page = CONFIRM;
+          if (!ALLOW_STALL_TRACK) {
 
-          d.status = "START: UKUR TRACK";
+            d.page = MENU;
+
+            d.menu = MODE_TRACKM;
+
+            d.status = "UKUR TRACK MANUAL";
+
+          } else {
+
+            d.page = CONFIRM;
+
+            d.status = "START: UKUR TRACK";
+          }
 
           return;
         }
 
-        // Jika cart jauh dari tengah, homing dahulu
+        // Bring cart to center if necessary
         if (fabsf(d.pos) > START_POS_PCT) {
 
           startHome(s);
@@ -2163,12 +2670,15 @@ void Controller::tick(
           break;
         }
 
-        // START mode Swing
+        // Start swing
         if (d.menu == MODE_SWING) {
 
-          if (!map.ok) {
+          const char *why =
+              startReason(s);
 
-            d.status = "ANGLE MAP BAD";
+          if (why) {
+
+            d.status = why;
 
             return;
           }
@@ -2178,7 +2688,7 @@ void Controller::tick(
           break;
         }
 
-        // START mode Balance
+        // Start balance
         if (!d.ready) {
 
           d.status = d.reason;
@@ -2196,26 +2706,30 @@ void Controller::tick(
     }
   }
 
-  // Jalankan state machine
-  if (d.page == TRACK)
+  // ==========================================================
+  // EXECUTE ACTIVE STATE
+  // ==========================================================
+
+  if (d.page == TRACK) {
 
     trackTick(s);
 
-  else if (d.page == HOMING)
+  } else if (d.page == HOMING) {
 
     homeTick(s);
 
-  else if (d.page == SETTLING)
+  } else if (d.page == SETTLING) {
 
     settleTick(s);
 
-  else if (d.page == BALANCING)
+  } else if (d.page == BALANCING) {
 
     balanceTick(s);
 
-  else if (d.page == SWINGING)
+  } else if (d.page == SWINGING) {
 
     swingTick(s);
+  }
 
   if (d.page != LIVE)
     d.ready = false;
@@ -2228,5 +2742,6 @@ void Controller::tick(
 bool Controller::motorActive(uint32_t ms) const {
 
   return motionPage() ||
+
          int32_t(brakeUntil - ms) > 0;
 }

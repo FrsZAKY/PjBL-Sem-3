@@ -6,25 +6,42 @@
 #include <freertos/task.h>
 
 // ============================================================================
-// LIVE TUNING PARAMETERS
+// 01. LIVE TUNING PARAMETERS
 // ============================================================================
 
 struct Params {
+
+  // Inner PID
   float kp, ki, kd;
+
+  // Outer loop
   float posKp, posKd, posMaxTilt, posTiltRate;
+
+  // Friction compensation
   float fricPwm, fricWidth, fricHz;
+
+  // Sensor filters
   float angleHz, omegaHz, velHz;
+
+  // Track measurement
   float seekPwm;
 
+  // Swing up
   float swKe, swEref, swKx, swKv;
   float swPwmMax, swPumpMin, swKickPwm;
+
+  // Swing capture and safety
   float swCapDeg, swCapDps, swCapKd;
   float swSoftPct, swLimitPct, swL;
 
+  // PRBS excitation
   float excPwm;
+
+  // Zero angle offset
   float zoff;
 
-  // Harus tetap di akhir untuk migrasi parameter V3
+  // Automatic trim
+  // HARUS tetap di akhir untuk kompatibilitas NVS V3
   float posKi;
 };
 
@@ -35,7 +52,7 @@ struct ParamInfo {
 };
 
 // ============================================================================
-// NVS PARAMETER STORAGE
+// 02. NVS PARAMETER STORAGE
 // ============================================================================
 
 struct ParamBlob {
@@ -49,14 +66,18 @@ static_assert(
     "Params harus float semua"
 );
 
-// Layout parameter versi lama, tanpa posKi
+// Struktur parameter lama V3, tanpa posKi
 struct ParamBlobV3 {
   uint32_t magic, version;
-  float p[sizeof(Params) / sizeof(float) - 1];
+
+  float p[
+      sizeof(Params) / sizeof(float) - 1
+  ];
+
   uint32_t crc;
 };
 
-// Penyimpanan panjang lintasan cart
+// Lebar lintasan hasil TRACK MANUAL
 struct SpanRec {
   uint32_t magic, version;
   int32_t span, sign;
@@ -64,7 +85,7 @@ struct SpanRec {
 };
 
 // ============================================================================
-// CALIBRATION DATA
+// 03. ANGLE CALIBRATION
 // ============================================================================
 
 // Kalibrasi sudut V2
@@ -80,8 +101,11 @@ struct AngleCal {
 // Kalibrasi V1 untuk migrasi data lama
 struct CalibrationV1 {
   uint32_t magic, version, generation;
+
   int32_t adc[8];
+
   int32_t left, right;
+
   uint32_t crc;
 };
 
@@ -90,6 +114,7 @@ struct StorageResult {
   bool ok;
 };
 
+// Data boot yang dikirim dari Core 0 ke Core 1
 struct BootInfo {
   AngleCal cal;
   bool calOK;
@@ -101,25 +126,33 @@ struct BootInfo {
 };
 
 // ============================================================================
-// ANGLE MAPPING
+// 04. ADC TO ANGLE MAPPING
 // ============================================================================
 
 struct AngleMap {
-  bool ok, swingOK, bottomVisible;
 
-  int sigma, n;
+  bool ok;
+  bool swingOK;
+  bool bottomVisible;
 
-  float ang[9], key[9];
-  float edgeLo, edgeHi;
+  int sigma;
+  int n;
+
+  float ang[9];
+  float key[9];
+
+  float edgeLo;
+  float edgeHi;
 
   const char *why;
 };
 
 // ============================================================================
-// ANGLE ESTIMATOR
+// 05. ANGLE ESTIMATOR
 // ============================================================================
 
 struct AngleEstimator {
+
   bool tracking = false;
   bool rawOK = false;
   bool lostValid = false;
@@ -141,9 +174,13 @@ struct AngleEstimator {
   float lostOmega = 0;
 
   void reset(uint32_t ms) {
+
     tracking = lostValid = false;
+
     miss = acq = 0;
+
     omega = 0;
+
     lostMs = ms;
   }
 
@@ -160,21 +197,25 @@ struct AngleEstimator {
 };
 
 // ============================================================================
-// BUTTON DEBOUNCE
+// 06. BUTTON DEBOUNCE
 // ============================================================================
 
 struct Button {
+
   bool raw = false;
   bool down = false;
+
   bool pressed = false;
   bool released = false;
 
   uint32_t changed = 0;
 
   void update(bool value, uint32_t now) {
+
     pressed = released = false;
 
     if (value != raw) {
+
       raw = value;
       changed = now;
     }
@@ -183,6 +224,7 @@ struct Button {
         uint32_t(now - changed) >= DEBOUNCE_MS) {
 
       down = raw;
+
       pressed = down;
       released = !down;
     }
@@ -190,7 +232,7 @@ struct Button {
 };
 
 // ============================================================================
-// STATE MACHINE
+// 07. STATE MACHINE
 // ============================================================================
 
 enum Page : uint8_t {
@@ -207,22 +249,15 @@ enum Page : uint8_t {
   TRACKM
 };
 
-// ============================================================================
-// MENU MODE
-// ============================================================================
-
 enum ModeItem : uint8_t {
   MODE_CAL = 0,
   MODE_BAL = 1,
   MODE_SWING = 2,
   MODE_TRACK = 3,
   MODE_TRACKM = 4,
+
   MODE_COUNT = 5
 };
-
-// ============================================================================
-// TRACK MEASUREMENT STATE
-// ============================================================================
 
 enum TrackStep : uint8_t {
   T_IDLE,
@@ -230,10 +265,6 @@ enum TrackStep : uint8_t {
   T_PAUSE,
   T_RIGHT
 };
-
-// ============================================================================
-// SWING UP STATE
-// ============================================================================
 
 enum SwingPhase : uint8_t {
   SW_NONE,
@@ -243,70 +274,118 @@ enum SwingPhase : uint8_t {
 };
 
 // ============================================================================
-// SENSOR SAMPLE
+// 08. REAL-TIME SENSOR SAMPLE
 // ============================================================================
 
 struct Sample {
-  int adc, count;
+
+  int adc;
+  int count;
 
   float dt;
+
   uint32_t ms;
 
   bool encOK;
   bool timingOK;
+
   bool limitL;
   bool limitR;
 };
 
 // ============================================================================
-// SYSTEM MONITORING DATA
+// 09. CONTROLLER DATA
 // ============================================================================
 
 struct Data {
+
+  // State machine
   Page page;
 
-  uint8_t menu, step, trackStep, swPhase;
+  uint8_t menu;
+  uint8_t step;
+  uint8_t trackStep;
+  uint8_t swPhase;
 
-  int adc, count, pwm, exc;
+  // Sensor and motor data
+  int adc;
+  int count;
+  int pwm;
+  int exc;
 
-  float rawPWM, angleTarget;
-  float theta, omega, rawTheta, energy;
-  float pos, vel, dtMs, homeProgress;
+  float rawPWM;
+  float angleTarget;
 
-  bool thetaOK, rawOK, calibrated;
-  bool mapOK, swingMapOK, bottomVisible;
+  // Pendulum data
+  float theta;
+  float omega;
+  float rawTheta;
+  float energy;
 
-  bool trackOK, referenced, encOK;
-  bool adcOK, ready, motorOn;
+  // Cart data
+  float pos;
+  float vel;
+  float dtMs;
+  float homeProgress;
 
-  float edgeLo, edgeHi, span;
+  // Angle status
+  bool thetaOK;
+  bool rawOK;
+  bool calibrated;
+  bool mapOK;
+  bool swingMapOK;
+  bool bottomVisible;
 
-  int trackLeft, trackRight, trackSign;
+  // System status
+  bool trackOK;
+  bool referenced;
+  bool encOK;
+  bool adcOK;
+  bool ready;
+  bool motorOn;
 
+  // Track and angle boundaries
+  float edgeLo;
+  float edgeHi;
+  float span;
+
+  int trackLeft;
+  int trackRight;
+  int trackSign;
+
+  // Status messages
   const char *status;
   const char *reason;
   const char *mapWhy;
 
-  AngleCal active, draft;
+  // Calibration
+  AngleCal active;
+  AngleCal draft;
 
   // ==========================================================================
-  // FAULT LOGGING
+  // FAULT DIAGNOSTICS
   // ==========================================================================
 
-  uint32_t faultSeq, faultAtMs;
+  uint32_t faultSeq;
+  uint32_t faultAtMs;
 
   const char *calWhy;
+
   uint32_t calFailSeq;
 
   const char *faultWhy;
 
-  uint8_t fMenu, fPhase;
+  uint8_t fMenu;
+  uint8_t fPhase;
 
   int fPwm;
 
-  float fPos, fVel;
-  float fTheta, fOmega;
-  float fEnergy, swMaxE;
+  float fPos;
+  float fVel;
+  float fTheta;
+  float fOmega;
+  float fEnergy;
+  float swMaxE;
 
   // ==========================================================================
   // AUTOMATIC TRIM
@@ -322,94 +401,150 @@ struct Data {
 
   const char *swRetryWhy;
 
-  float rPos, rTheta;
+  float rPos;
+  float rTheta;
 
   // ==========================================================================
-  // SAVED TRACK SPAN
+  // TRACK STORAGE
   // ==========================================================================
 
-  int32_t savedSpan, savedSign;
+  int32_t savedSpan;
+  int32_t savedSign;
 
   bool spanUsed;
 
   // ==========================================================================
-  // TRACK DIAGNOSTIC
+  // TRACK DIAGNOSTICS
   // ==========================================================================
 
   uint32_t tEndSeq;
 
   const char *tEndWhy;
 
-  int tEndCount, tEndMoved;
+  int tEndCount;
+  int tEndMoved;
 
   float tEndCruise;
 
   uint8_t tEndStep;
+
+  // ==========================================================================
+  // OPTIMIZED - REAL-TIME PERFORMANCE MONITORING
+  // ==========================================================================
+
+  uint32_t execMaxUs;
+  uint32_t jitterMaxUs;
+
+  uint32_t overruns;
+  uint32_t timingFaults;
+
+  uint32_t telemDropped;
 };
 
 // ============================================================================
-// TELEMETRY ROW
+// 10. SERIAL TELEMETRY DATA
 // ============================================================================
 
 struct TelemRow {
-  uint32_t seq, us;
 
-  uint8_t page, menu, phase, flags;
+  uint32_t seq;
+  uint32_t us;
 
-  int adc, count, pwm, exc;
+  uint8_t page;
+  uint8_t menu;
+  uint8_t phase;
+  uint8_t flags;
 
-  float theta, omega, raw;
-  float pos, vel;
-  float u, target;
-  float energy, dtMs;
+  int adc;
+  int count;
+  int pwm;
+  int exc;
+
+  float theta;
+  float omega;
+  float raw;
+
+  float pos;
+  float vel;
+
+  float u;
+  float target;
+  float energy;
+  float dtMs;
 };
 
-// ============================================================================
-// TELEMETRY BIT FLAGS
-// ============================================================================
-
+// Telemetry bit flags
 constexpr uint8_t F_THETA = 1;
-constexpr uint8_t F_RAW = 2;
-constexpr uint8_t F_REF = 4;
-constexpr uint8_t F_ENC = 8;
-constexpr uint8_t F_TIME = 16;
-constexpr uint8_t F_CAL = 32;
+constexpr uint8_t F_RAW   = 2;
+constexpr uint8_t F_REF   = 4;
+constexpr uint8_t F_ENC   = 8;
+constexpr uint8_t F_TIME  = 16;
+constexpr uint8_t F_CAL   = 32;
 constexpr uint8_t F_TRACK = 64;
 constexpr uint8_t F_MOTOR = 128;
 
 // ============================================================================
-// CORE 1 - CONTROL CONTEXT
+// 11. CORE 1 - REAL-TIME CONTROL CONTEXT
 // ============================================================================
 
 class Controller;
 
 struct ControlCtx {
+
   Controller *c = nullptr;
 
-  Button startBtn, stopBtn;
+  Button startBtn;
+  Button stopBtn;
 
   bool armed = false;
+
   bool startPending = false;
   bool stopPending = false;
+
   bool blocked = false;
 
+  // FreeRTOS periodic scheduling
   TickType_t wake = 0;
 
   uint32_t prevUs = 0;
   uint32_t seq = 0;
   uint32_t dropped = 0;
+
+  // ==========================================================================
+  // OPTIMIZED - INDEPENDENT TELEMETRY SCHEDULING
+  // ==========================================================================
+
+  uint32_t nextTelemUs = 0;
+
+  // ==========================================================================
+  // OPTIMIZED - CONTROL TIMING DIAGNOSTICS
+  // ==========================================================================
+
+  uint32_t execMaxUs = 0;
+  uint32_t jitterMaxUs = 0;
+
+  uint32_t overruns = 0;
+  uint32_t timingFaults = 0;
 };
 
 // ============================================================================
-// CORE 0 - MONITOR CONTEXT
+// 12. CORE 0 - MONITORING CONTEXT
 // ============================================================================
 
 struct MonitorCtx {
+
+  // Periodic scheduling
   uint32_t lastStatus = 0;
   uint32_t lastOLED = 0;
+
   uint32_t menuSince = 0;
   uint32_t lastCharMs = 0;
 
+  // OPTIMIZED - Performance report and NVS retry
+  uint32_t lastPerf = 0;
+  uint32_t lastSpanTryMs = 0;
+
+  // OLED state
   int lastMenu = -1;
   int lastStep = -1;
 
@@ -417,12 +552,16 @@ struct MonitorCtx {
 
   bool lastTrackOK = false;
 
+  // Serial command buffer
   char line[72];
+
   int lineLen = 0;
 
+  // Parameters and controller data
   Params params;
   Data d;
 
+  // Fault monitoring
   uint32_t lastFaultSeq = 0;
   uint32_t lastCalFailSeq = 0;
 
@@ -432,8 +571,10 @@ struct MonitorCtx {
 
   int lastPage = -1;
 
+  // NVS track span synchronization
   int32_t nvsSpan = 0;
   int32_t nvsSign = 0;
 
+  // Data reception status
   bool gotData = false;
 };

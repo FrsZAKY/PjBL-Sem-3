@@ -3,7 +3,6 @@
 
 #include <Arduino.h>
 #include <driver/pulse_cnt.h>
-#include "config.h"
 
 // ============================================================================
 // HARDWARE ENCODER
@@ -18,8 +17,10 @@ extern pcnt_unit_handle_t encoder;
 // Motor bebas, EN LOW
 void motorCoast();
 
-// Motor aktif, PWM 0 = active brake
-void motorDrive(int pwm);
+// Motor aktif dengan PWM 11-bit
+// Input float menggunakan skala kontrol -1023 hingga +1023
+// Return true jika PWM berhasil diterapkan
+bool motorDrive(float pwm);
 
 // ============================================================================
 // ADC - ANGLE SENSOR

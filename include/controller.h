@@ -5,6 +5,7 @@
 
 // ============================================================================
 // CONTROLLER - STATE MACHINE & CONTROL (CORE 1)
+// V8 OPTIMIZED - 500 Hz / 11-bit PWM
 // ============================================================================
 
 class Controller {
@@ -26,6 +27,10 @@ public:
   float edgeRawVel = 0;
 
   int lastPwm = 0;
+
+  // OPTIMIZED - High precision PWM
+  float precisePwm = 0;
+  bool preciseValid = false;
 
   bool posPrevOK = false;
 
@@ -165,6 +170,9 @@ public:
   bool recQuiet = false;
 
   int recDir = 0;
+
+  // OPTIMIZED - Recovery direction protection
+  float recBestDistance = 0;
 
   // ==========================================================================
   // PRBS - SYSTEM IDENTIFICATION

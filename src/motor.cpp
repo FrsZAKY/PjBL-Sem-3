@@ -1,6 +1,9 @@
 
 #include "motor.h"
+#include "config.h"
 #include "utils.h"
+
+#include <math.h>
 
 // ============================================================================
 // HARDWARE ENCODER
@@ -12,7 +15,9 @@ pcnt_unit_handle_t encoder = nullptr;
 // MOTOR COAST
 // ============================================================================
 
-// Motor bebas (EN LOW), cart dapat digeser secara manual
+// Motor bebas (EN LOW)
+// Cart dapat digeser secara manual
+
 void motorCoast() {
 
   digitalWrite(EN, LOW);
@@ -22,31 +27,64 @@ void motorCoast() {
 }
 
 // ============================================================================
-// MOTOR DRIVE
+// MOTOR DRIVE - OPTIMIZED 11-BIT PWM
 // ============================================================================
 
-// Motor aktif, PWM 0 = active brake
-void motorDrive(int pwm) {
+bool motorDrive(float command) {
 
-  pwm = iclamp(pwm, -PWM_LIMIT, PWM_LIMIT) * MOTOR_SIGN;
+  // Proteksi apabila output kontrol NaN atau Infinity
+  if (!isfinite(command)) {
 
-  if (pwm > 0) {
-
-    ledcWrite(LPWM, 0);
-    ledcWrite(RPWM, pwm);
-
-  } else if (pwm < 0) {
-
-    ledcWrite(RPWM, 0);
-    ledcWrite(LPWM, -pwm);
-
-  } else {
-
-    ledcWrite(RPWM, 0);
-    ledcWrite(LPWM, 0);
+    motorCoast();
+    return false;
   }
 
+  // Skala kontrol tetap -1023 hingga +1023
+  // Konversi langsung dari float ke PWM hardware 11-bit
+
+  int pwm = int(lroundf(
+      fclamp(
+          command,
+          -float(PWM_LIMIT),
+          float(PWM_LIMIT)
+      ) * PWM_HW_SCALE
+  )) * MOTOR_SIGN;
+
+  bool ok;
+
+  // Motor arah positif
+  if (pwm > 0) {
+
+    ok =
+        ledcWrite(LPWM, 0) &&
+        ledcWrite(RPWM, pwm);
+
+  // Motor arah negatif
+  } else if (pwm < 0) {
+
+    ok =
+        ledcWrite(RPWM, 0) &&
+        ledcWrite(LPWM, -pwm);
+
+  // Active brake
+  } else {
+
+    ok =
+        ledcWrite(RPWM, 0) &&
+        ledcWrite(LPWM, 0);
+  }
+
+  // Proteksi kegagalan penulisan PWM
+  if (!ok) {
+
+    motorCoast();
+    return false;
+  }
+
+  // Aktifkan motor jika PWM berhasil diterapkan
   digitalWrite(EN, HIGH);
+
+  return true;
 }
 
 // ============================================================================
@@ -78,15 +116,18 @@ int readADC() {
 
   int sum = 0;
 
-  for (int i = ADC_TRIM;
-       i < ADC_SAMPLES - ADC_TRIM;
-       ++i) {
+  for (
+      int i = ADC_TRIM;
+      i < ADC_SAMPLES - ADC_TRIM;
+      ++i
+  ) {
 
     sum += v[i];
   }
 
-  return (sum + (ADC_SAMPLES - 2 * ADC_TRIM) / 2) /
-         (ADC_SAMPLES - 2 * ADC_TRIM);
+  return
+      (sum + (ADC_SAMPLES - 2 * ADC_TRIM) / 2) /
+      (ADC_SAMPLES - 2 * ADC_TRIM);
 }
 
 // ============================================================================
@@ -98,27 +139,41 @@ void setupEncoder() {
   pinMode(ENC_A, INPUT);
   pinMode(ENC_B, INPUT);
 
-  // Konfigurasi counter
+  // ==========================================================================
+  // PCNT UNIT CONFIGURATION
+  // ==========================================================================
+
   pcnt_unit_config_t u = {};
 
   u.high_limit = 30000;
   u.low_limit = -30000;
+
+  // Akumulasi counter ketika mencapai batas hardware
   u.flags.accum_count = true;
 
   ESP_ERROR_CHECK(
       pcnt_new_unit(&u, &encoder)
   );
 
-  // Glitch filter 1000 ns
+  // ==========================================================================
+  // GLITCH FILTER
+  // ==========================================================================
+
   pcnt_glitch_filter_config_t f = {};
 
   f.max_glitch_ns = 1000;
 
   ESP_ERROR_CHECK(
-      pcnt_unit_set_glitch_filter(encoder, &f)
+      pcnt_unit_set_glitch_filter(
+          encoder,
+          &f
+      )
   );
 
-  // Konfigurasi channel A dan B
+  // ==========================================================================
+  // QUADRATURE ENCODER CHANNELS
+  // ==========================================================================
+
   pcnt_chan_config_t a = {};
   pcnt_chan_config_t b = {};
 
@@ -132,14 +187,25 @@ void setupEncoder() {
   pcnt_channel_handle_t cb = nullptr;
 
   ESP_ERROR_CHECK(
-      pcnt_new_channel(encoder, &a, &ca)
+      pcnt_new_channel(
+          encoder,
+          &a,
+          &ca
+      )
   );
 
   ESP_ERROR_CHECK(
-      pcnt_new_channel(encoder, &b, &cb)
+      pcnt_new_channel(
+          encoder,
+          &b,
+          &cb
+      )
   );
 
-  // Channel A
+  // ==========================================================================
+  // CHANNEL A
+  // ==========================================================================
+
   ESP_ERROR_CHECK(
       pcnt_channel_set_edge_action(
           ca,
@@ -156,7 +222,10 @@ void setupEncoder() {
       )
   );
 
-  // Channel B
+  // ==========================================================================
+  // CHANNEL B
+  // ==========================================================================
+
   ESP_ERROR_CHECK(
       pcnt_channel_set_edge_action(
           cb,
@@ -173,16 +242,28 @@ void setupEncoder() {
       )
   );
 
-  // Watch point untuk akumulasi counter
+  // ==========================================================================
+  // COUNTER WATCH POINTS
+  // ==========================================================================
+
   ESP_ERROR_CHECK(
-      pcnt_unit_add_watch_point(encoder, 30000)
+      pcnt_unit_add_watch_point(
+          encoder,
+          30000
+      )
   );
 
   ESP_ERROR_CHECK(
-      pcnt_unit_add_watch_point(encoder, -30000)
+      pcnt_unit_add_watch_point(
+          encoder,
+          -30000
+      )
   );
 
-  // Aktifkan encoder
+  // ==========================================================================
+  // START HARDWARE ENCODER
+  // ==========================================================================
+
   ESP_ERROR_CHECK(
       pcnt_unit_enable(encoder)
   );
