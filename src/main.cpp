@@ -9,51 +9,57 @@
 // ============================================================================
 // INVERTED PENDULUM V8 OPTIMIZED + PID TUNING
 //
-// PWM       : 11-bit / 20 kHz
-// Control   : 500 Hz / 2 ms
-// Telemetry : 200 Hz
-// Serial    : 460800 baud
-// Mode      : 6
+// PWM     : 11-bit / 20 kHz
+// Control : 500 Hz / 2 ms
+// Serial  : 460800 baud
+//
+// FIX:
+// - ADC initialization
+// - PWM frequency validation
+// - Boot diagnostics
 // ============================================================================
 
 void setup() {
 
   // ==========================================================================
-  // SERIAL COMMUNICATION
-  // ==========================================================================
-
-  Serial.setTxBufferSize(4096);
-  Serial.begin(SERIAL_BAUD);
-
-  // ==========================================================================
-  // MOTOR DRIVER - SAFE INITIALIZATION
+  // 01. SAFE MOTOR INITIALIZATION
   // ==========================================================================
 
   pinMode(EN, OUTPUT);
   digitalWrite(EN, LOW);
 
   pinMode(RPWM, OUTPUT);
-  digitalWrite(RPWM, LOW);
-
   pinMode(LPWM, OUTPUT);
+
+  digitalWrite(RPWM, LOW);
   digitalWrite(LPWM, LOW);
 
   // ==========================================================================
-  // SENSOR INPUT
+  // 02. SERIAL COMMUNICATION
+  // ==========================================================================
+
+  Serial.setTxBufferSize(4096);
+  Serial.begin(SERIAL_BAUD);
+
+  delay(500);
+
+  Serial.println();
+  Serial.println("========================");
+  Serial.println("I,BOOT START V8 OPT");
+  Serial.println("========================");
+
+  // ==========================================================================
+  // 03. GPIO CONFIGURATION
   // ==========================================================================
 
   pinMode(R_IS, INPUT);
   pinMode(L_IS, INPUT);
-  pinMode(ANGLE_PIN, INPUT);
 
-  // ==========================================================================
-  // PUSHBUTTON
-  // ==========================================================================
+  pinMode(ANGLE_PIN, INPUT);
 
   pinMode(BTN_START, INPUT_PULLUP);
   pinMode(BTN_STOP, INPUT_PULLUP);
 
-  // Optional limit switch
   if (LIMIT_L >= 0)
     pinMode(LIMIT_L, INPUT_PULLUP);
 
@@ -61,118 +67,141 @@ void setup() {
     pinMode(LIMIT_R, INPUT_PULLUP);
 
   // ==========================================================================
-  // ADC CONFIGURATION
+  // 04. ADC INITIALIZATION - FIXED
   // ==========================================================================
 
   analogReadResolution(12);
 
-  analogSetPinAttenuation(
+  // Configure attenuation before registering ADC channel
+  analogSetAttenuation(ADC_11db);
+
+  // First reading initializes the ADC channel
+  int initialADC = analogRead(ANGLE_PIN);
+
+  Serial.printf(
+      "I,ADC INIT GPIO=%d VALUE=%d\n",
       ANGLE_PIN,
-      ADC_11db
+      initialADC
   );
 
   // ==========================================================================
-  // CPU AND FREERTOS VALIDATION
+  // 05. CPU AND FREERTOS VALIDATION
   // ==========================================================================
+
+  Serial.printf(
+      "I,CPU CORES=%d CPU=%luMHz APB=%luHz\n",
+      ESP.getChipCores(),
+      (unsigned long)getCpuFrequencyMhz(),
+      (unsigned long)getApbFrequency()
+  );
 
   if (configTICK_RATE_HZ != 1000 ||
       ESP.getChipCores() != 2) {
 
-    Serial.println(
-        "I,RTOS/CPU CONFIG FAIL"
+    Serial.println("I,RTOS/CPU CONFIG FAIL");
+    return;
+  }
+
+  Serial.println("I,CPU/RTOS OK");
+
+  // ==========================================================================
+  // 06. PWM CLOCK SOURCE
+  // ==========================================================================
+
+  if (!ledcSetClockSource(LEDC_USE_APB_CLK)) {
+
+    Serial.println("I,APB CLOCK FAIL");
+    return;
+  }
+
+  Serial.println("I,APB CLOCK OK");
+
+  // ==========================================================================
+  // 07. PWM HARDWARE INITIALIZATION
+  // ==========================================================================
+
+  bool pwmR = ledcAttach(
+      RPWM,
+      PWM_FREQ,
+      PWM_BITS
+  );
+
+  bool pwmL = ledcAttach(
+      LPWM,
+      PWM_FREQ,
+      PWM_BITS
+  );
+
+  if (!pwmR || !pwmL) {
+
+    digitalWrite(EN, LOW);
+
+    Serial.printf(
+        "I,PWM INIT FAIL R=%d L=%d\n",
+        int(pwmR),
+        int(pwmL)
     );
 
     return;
   }
 
-  // ==========================================================================
-  // PWM CLOCK - APB
-  // ==========================================================================
-
-  if (!ledcSetClockSource(
-          LEDC_USE_APB_CLK
-      )) {
-
-    Serial.println(
-        "I,APB CLOCK FAIL"
-    );
-
-    return;
-  }
+  motorCoast();
 
   // ==========================================================================
-  // PWM INITIALIZATION - 11-BIT / 20 kHz
+  // 08. PWM FREQUENCY VALIDATION - FIXED
   // ==========================================================================
 
-  if (!ledcAttach(
-          RPWM,
-          PWM_FREQ,
-          PWM_BITS
-      ) ||
+  // ledcReadFreq() returns zero when duty is zero.
+  // ledcChangeFrequency() returns configured timer frequency.
 
-      !ledcAttach(
-          LPWM,
-          PWM_FREQ,
-          PWM_BITS
-      )) {
+  uint32_t freqR = ledcChangeFrequency(
+      RPWM,
+      PWM_FREQ,
+      PWM_BITS
+  );
 
-    Serial.println(
-        "I,PWM INIT FAIL - EN LOW"
-    );
+  uint32_t freqL = ledcChangeFrequency(
+      LPWM,
+      PWM_FREQ,
+      PWM_BITS
+  );
 
-    return;
-  }
+  motorCoast();
 
-  // ==========================================================================
-  // PWM FREQUENCY VALIDATION
-  // ==========================================================================
+  Serial.printf(
+      "I,PWM CHECK R=%lu L=%lu Hz\n",
+      (unsigned long)freqR,
+      (unsigned long)freqL
+  );
 
-  uint32_t freqR = ledcReadFreq(RPWM);
-  uint32_t freqL = ledcReadFreq(LPWM);
+  // Frequency tolerance: +/- 1%
 
   if (freqR < 19800 ||
       freqR > 20200 ||
-
       freqL < 19800 ||
       freqL > 20200) {
 
-    motorCoast();
-
-    Serial.println(
-        "I,PWM FREQ FAIL"
-    );
-
+    Serial.println("I,PWM FREQ FAIL");
     return;
   }
 
-  // ==========================================================================
-  // PRINT HARDWARE CONFIGURATION
-  // ==========================================================================
-
   Serial.printf(
-
-      "I,V8 OPT PWM=%d-bit "
-      "R=%lu L=%lu Hz "
-      "control=%d ms units=0..%d\n",
-
+      "I,PWM OK: %d-bit / %dHz / MAX=%d\n",
       PWM_BITS,
-
-      (unsigned long)freqR,
-      (unsigned long)freqL,
-
-      SAMPLE_MS,
-      PWM_LIMIT
+      PWM_FREQ,
+      PWM_HW_LIMIT
   );
 
   // ==========================================================================
-  // MOTOR OFF AND HARDWARE ENCODER
+  // 09. HARDWARE PCNT ENCODER
   // ==========================================================================
 
-  motorCoast();
   setupEncoder();
 
+  Serial.println("I,ENCODER OK");
+
   // ==========================================================================
-  // FREERTOS QUEUE - ORIGINAL
+  // 10. FREERTOS QUEUES
   // ==========================================================================
 
   telemetry = xQueueCreate(
@@ -211,19 +240,13 @@ void setup() {
   );
 
   // ==========================================================================
-  // NEW - PID TUNING QUEUE
+  // 11. PID TUNING QUEUES
   // ==========================================================================
-
-  // Permintaan penyimpanan PID
-  // Core 1 -> Core 0
 
   pidSaveQueue = xQueueCreate(
       1,
       sizeof(Params)
   );
-
-  // Hasil penyimpanan PID
-  // Core 0 -> Core 1
 
   pidSaveResultQueue = xQueueCreate(
       1,
@@ -231,13 +254,13 @@ void setup() {
   );
 
   // ==========================================================================
-  // FLASH / NVS MUTEX
+  // 12. FLASH / NVS MUTEX
   // ==========================================================================
 
   flashLock = xSemaphoreCreateMutex();
 
   // ==========================================================================
-  // RESOURCE VALIDATION
+  // 13. RESOURCE VALIDATION
   // ==========================================================================
 
   if (!telemetry ||
@@ -253,25 +276,23 @@ void setup() {
 
     motorCoast();
 
-    Serial.println(
-        "I,QUEUE FAIL - MOTOR OFF"
-    );
+    Serial.println("I,QUEUE FAIL - MOTOR OFF");
 
     return;
   }
 
+  Serial.println("I,QUEUE OK");
+
+  Serial.printf(
+      "I,FREE HEAP=%lu bytes\n",
+      (unsigned long)ESP.getFreeHeap()
+  );
+
   // ==========================================================================
-  // CORE 1 - REAL-TIME CONTROLLER
-  //
-  // Priority : 4
-  // Stack    : 8192 bytes
-  //
-  // ADC, PCNT, PID, Swing Up,
-  // Safety, PWM and PID Tuning
+  // 14. CORE 1 - REAL-TIME CONTROL
   // ==========================================================================
 
   if (xTaskCreatePinnedToCore(
-
           controlTask,
           "Control",
           8192,
@@ -279,30 +300,22 @@ void setup() {
           4,
           &controlHandle,
           1
-
       ) != pdPASS) {
 
     motorCoast();
 
-    Serial.println(
-        "I,CONTROL TASK FAIL"
-    );
+    Serial.println("I,CONTROL TASK FAIL");
 
     return;
   }
 
+  Serial.println("I,CORE 1 OK");
+
   // ==========================================================================
-  // CORE 0 - MONITORING
-  //
-  // Priority : 1
-  // Stack    : 8192 bytes
-  //
-  // OLED, Serial, Live Tuning,
-  // NVS and Telemetry
+  // 15. CORE 0 - OLED, SERIAL, NVS
   // ==========================================================================
 
   if (xTaskCreatePinnedToCore(
-
           monitorTask,
           "Monitor",
           8192,
@@ -310,17 +323,27 @@ void setup() {
           1,
           nullptr,
           0
-
       ) != pdPASS) {
 
     motorCoast();
 
-    Serial.println(
-        "I,MONITOR TASK FAIL"
-    );
+    Serial.println("I,MONITOR TASK FAIL");
 
     return;
   }
+
+  Serial.println("I,CORE 0 OK");
+
+  // ==========================================================================
+  // 16. BOOT COMPLETE
+  // ==========================================================================
+
+  Serial.printf(
+      "I,CONTROL PERIOD=%dms\n",
+      SAMPLE_MS
+  );
+
+  Serial.println("I,BOOT COMPLETE");
 }
 
 // ============================================================================
@@ -328,9 +351,6 @@ void setup() {
 // ============================================================================
 
 void loop() {
-
-  // Semua pekerjaan dijalankan
-  // melalui FreeRTOS Task.
 
   vTaskDelay(pdMS_TO_TICKS(1000));
 }
