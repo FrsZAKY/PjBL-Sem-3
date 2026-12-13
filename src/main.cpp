@@ -7,12 +7,13 @@
 #include <driver/ledc.h>
 
 // ============================================================================
-// INVERTED PENDULUM V8 OPTIMIZED
-// ESP32 DUAL CORE
+// INVERTED PENDULUM V8 OPTIMIZED + PID TUNING
 //
-// PWM     : 11-bit / 20 kHz
-// Control : 500 Hz / 2 ms
-// Serial  : 460800 baud
+// PWM       : 11-bit / 20 kHz
+// Control   : 500 Hz / 2 ms
+// Telemetry : 200 Hz
+// Serial    : 460800 baud
+// Mode      : 6
 // ============================================================================
 
 void setup() {
@@ -22,7 +23,6 @@ void setup() {
   // ==========================================================================
 
   Serial.setTxBufferSize(4096);
-
   Serial.begin(SERIAL_BAUD);
 
   // ==========================================================================
@@ -44,7 +44,6 @@ void setup() {
 
   pinMode(R_IS, INPUT);
   pinMode(L_IS, INPUT);
-
   pinMode(ANGLE_PIN, INPUT);
 
   // ==========================================================================
@@ -131,8 +130,6 @@ void setup() {
   uint32_t freqR = ledcReadFreq(RPWM);
   uint32_t freqL = ledcReadFreq(LPWM);
 
-  // Frequency tolerance: +/- 1%
-
   if (freqR < 19800 ||
       freqR > 20200 ||
 
@@ -172,11 +169,10 @@ void setup() {
   // ==========================================================================
 
   motorCoast();
-
   setupEncoder();
 
   // ==========================================================================
-  // FREERTOS QUEUE
+  // FREERTOS QUEUE - ORIGINAL
   // ==========================================================================
 
   telemetry = xQueueCreate(
@@ -215,6 +211,26 @@ void setup() {
   );
 
   // ==========================================================================
+  // NEW - PID TUNING QUEUE
+  // ==========================================================================
+
+  // Permintaan penyimpanan PID
+  // Core 1 -> Core 0
+
+  pidSaveQueue = xQueueCreate(
+      1,
+      sizeof(Params)
+  );
+
+  // Hasil penyimpanan PID
+  // Core 0 -> Core 1
+
+  pidSaveResultQueue = xQueueCreate(
+      1,
+      sizeof(PidTuneResult)
+  );
+
+  // ==========================================================================
   // FLASH / NVS MUTEX
   // ==========================================================================
 
@@ -231,10 +247,14 @@ void setup() {
       !saveResultQueue ||
       !paramQueue ||
       !telemQueue ||
+      !pidSaveQueue ||
+      !pidSaveResultQueue ||
       !flashLock) {
 
+    motorCoast();
+
     Serial.println(
-        "I,QUEUE FAIL"
+        "I,QUEUE FAIL - MOTOR OFF"
     );
 
     return;
@@ -247,7 +267,7 @@ void setup() {
   // Stack    : 8192 bytes
   //
   // ADC, PCNT, PID, Swing Up,
-  // Safety and PWM
+  // Safety, PWM and PID Tuning
   // ==========================================================================
 
   if (xTaskCreatePinnedToCore(
@@ -261,6 +281,8 @@ void setup() {
           1
 
       ) != pdPASS) {
+
+    motorCoast();
 
     Serial.println(
         "I,CONTROL TASK FAIL"
@@ -291,6 +313,8 @@ void setup() {
 
       ) != pdPASS) {
 
+    motorCoast();
+
     Serial.println(
         "I,MONITOR TASK FAIL"
     );
@@ -305,8 +329,8 @@ void setup() {
 
 void loop() {
 
-  // Seluruh pekerjaan dijalankan
-  // oleh FreeRTOS Task.
+  // Semua pekerjaan dijalankan
+  // melalui FreeRTOS Task.
 
   vTaskDelay(pdMS_TO_TICKS(1000));
 }

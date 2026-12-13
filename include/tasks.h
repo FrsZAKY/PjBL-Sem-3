@@ -17,13 +17,23 @@ extern QueueHandle_t saveQueue, saveResultQueue;
 extern QueueHandle_t telemQueue, paramQueue;
 
 // ============================================================================
+// NEW - PID TUNING QUEUE
+// ============================================================================
+
+// Permintaan penyimpanan PID dari Core 1 ke Core 0
+extern QueueHandle_t pidSaveQueue;
+
+// Hasil penyimpanan PID dari Core 0 ke Core 1
+extern QueueHandle_t pidSaveResultQueue;
+
+// ============================================================================
 // TASK HANDLE
 // ============================================================================
 
 extern TaskHandle_t controlHandle;
 
 // ============================================================================
-// OPTIMIZED - FLASH & NVS MUTEX
+// FLASH & NVS MUTEX
 // ============================================================================
 
 extern SemaphoreHandle_t flashLock;
