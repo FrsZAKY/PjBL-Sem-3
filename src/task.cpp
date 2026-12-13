@@ -7,7 +7,10 @@
 #include "calibration.h"
 #include "utils.h"
 
+#include <Arduino.h>
 #include <Wire.h>
+
+#include <driver/gptimer.h>
 #include <esp_timer.h>
 #include <esp_attr.h>
 
@@ -18,11 +21,18 @@
 #include <stdio.h>
 
 // ============================================================================
-// IP570 V9 HARDWARE OPTIMIZED + STARTUP LOADING SCREEN
+// IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
 //
-// Core 1 : GPTimer, ADC DMA, PCNT, PID, PWM
+// Core 1 : GPTimer, ADC DMA, PCNT, Controller, PWM
 // Core 0 : OLED, Serial, NVS, Parameter Management
+//
+// Algorithm : Original V8
+// Hardware  : V9 Optimized
+//
+// Initial control validation : 200 Hz / 5 ms
+// Final target               : 500 Hz / 2 ms
 // ============================================================================
+
 
 // ============================================================================
 // 01. GLOBAL QUEUES AND TASK HANDLES
@@ -47,8 +57,13 @@ SemaphoreHandle_t flashLock = nullptr;
 
 static SemaphoreHandle_t paramGuard = nullptr;
 
+// Diakses ketika flashLock dipegang.
+
+static uint32_t flashEpoch = 0;
+
+
 // ============================================================================
-// 02. HARDWARE CONTROL TIMER
+// 02. HARDWARE GPTIMER
 // ============================================================================
 
 gptimer_handle_t controlTimer = nullptr;
@@ -61,18 +76,13 @@ static portMUX_TYPE timerMux =
     portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint32_t timerSequence = 0;
-
 static volatile uint32_t timerTimestampUs = 0;
 
-// Hanya diakses ketika flashLock dipegang.
-
-static uint32_t flashEpoch = 0;
-
 struct TimerSnapshot {
-
   uint32_t sequence;
   uint32_t timestampUs;
 };
+
 
 // ============================================================================
 // 03. GPTIMER INTERRUPT
@@ -83,20 +93,17 @@ static bool IRAM_ATTR onControlAlarm(
     const gptimer_alarm_event_data_t *edata,
     void *userData
 ) {
-
   (void)timer;
   (void)edata;
   (void)userData;
 
-  uint32_t now =
-      uint32_t(esp_timer_get_time());
+  uint32_t now = uint32_t(esp_timer_get_time());
 
   portENTER_CRITICAL_ISR(&timerMux);
 
-  // FIX: hindari warning volatile increment C++20.
+  // Hindari warning volatile increment.
 
   timerSequence = timerSequence + 1u;
-
   timerTimestampUs = now;
 
   portEXIT_CRITICAL_ISR(&timerMux);
@@ -112,7 +119,6 @@ static bool IRAM_ATTR onControlAlarm(
 }
 
 static TimerSnapshot getTimerSnapshot() {
-
   TimerSnapshot result = {};
 
   portENTER_CRITICAL(&timerMux);
@@ -125,8 +131,9 @@ static TimerSnapshot getTimerSnapshot() {
   return result;
 }
 
+
 // ============================================================================
-// 04. HARDWARE TIMER INITIALIZATION
+// 04. INITIALIZE GPTIMER
 // ============================================================================
 
 bool setupControlTimer() {
@@ -134,36 +141,26 @@ bool setupControlTimer() {
   if (controlTimer != nullptr)
     return true;
 
-  controlTickSemaphore =
-      xSemaphoreCreateBinary();
+  controlTickSemaphore = xSemaphoreCreateBinary();
 
   if (!controlTickSemaphore)
     return false;
 
-  gptimer_config_t timerConfig = {};
+  gptimer_config_t cfg = {};
 
-  timerConfig.clk_src =
-      GPTIMER_CLK_SRC_DEFAULT;
-
-  timerConfig.direction =
-      GPTIMER_COUNT_UP;
-
-  timerConfig.resolution_hz =
-      CONTROL_TIMER_HZ;
+  cfg.clk_src = GPTIMER_CLK_SRC_DEFAULT;
+  cfg.direction = GPTIMER_COUNT_UP;
+  cfg.resolution_hz = CONTROL_TIMER_HZ;
 
   esp_err_t err = gptimer_new_timer(
-      &timerConfig,
+      &cfg,
       &controlTimer
   );
 
   if (err != ESP_OK) {
-
     controlTimer = nullptr;
-
     vSemaphoreDelete(controlTickSemaphore);
-
     controlTickSemaphore = nullptr;
-
     return false;
   }
 
@@ -178,106 +175,72 @@ bool setupControlTimer() {
   );
 
   if (err != ESP_OK) {
-
     gptimer_del_timer(controlTimer);
-
     controlTimer = nullptr;
-
     vSemaphoreDelete(controlTickSemaphore);
-
     controlTickSemaphore = nullptr;
-
     return false;
   }
 
-  gptimer_alarm_config_t alarmConfig = {};
+  gptimer_alarm_config_t alarm = {};
 
-  alarmConfig.alarm_count =
-      CONTROL_TIMER_ALARM;
-
-  alarmConfig.reload_count = 0;
-
-  alarmConfig.flags.auto_reload_on_alarm = true;
+  alarm.alarm_count = CONTROL_TIMER_ALARM;
+  alarm.reload_count = 0;
+  alarm.flags.auto_reload_on_alarm = true;
 
   err = gptimer_set_alarm_action(
       controlTimer,
-      &alarmConfig
+      &alarm
   );
 
   if (err != ESP_OK) {
-
     gptimer_del_timer(controlTimer);
-
     controlTimer = nullptr;
-
     vSemaphoreDelete(controlTickSemaphore);
-
     controlTickSemaphore = nullptr;
-
     return false;
   }
 
   err = gptimer_enable(controlTimer);
 
   if (err != ESP_OK) {
-
     gptimer_del_timer(controlTimer);
-
     controlTimer = nullptr;
-
     vSemaphoreDelete(controlTickSemaphore);
-
     controlTickSemaphore = nullptr;
-
     return false;
   }
 
   return true;
 }
 
+
 // ============================================================================
-// 05. START AND STOP HARDWARE TIMER
+// 05. START AND STOP GPTIMER
 // ============================================================================
 
 bool startControlTimer() {
 
-  if (!controlTimer ||
-      !controlTickSemaphore)
+  if (!controlTimer || !controlTickSemaphore)
     return false;
 
   if (timerRunning)
     return true;
 
-  xSemaphoreTake(
-      controlTickSemaphore,
-      0
-  );
+  xSemaphoreTake(controlTickSemaphore, 0);
 
   portENTER_CRITICAL(&timerMux);
 
   timerSequence = 0;
-
   timerTimestampUs = 0;
 
   portEXIT_CRITICAL(&timerMux);
 
-  if (
-      gptimer_set_raw_count(
-          controlTimer,
-          0
-      ) != ESP_OK
-  ) {
-
+  if (gptimer_set_raw_count(controlTimer, 0) != ESP_OK)
     return false;
-  }
 
-  if (
-      gptimer_start(controlTimer)
-      != ESP_OK
-  ) {
-
+  if (gptimer_start(controlTimer) != ESP_OK)
     return false;
-  }
 
   timerRunning = true;
 
@@ -292,39 +255,28 @@ bool stopControlTimer() {
   if (!timerRunning)
     return true;
 
-  // Timer hanya boleh dihentikan
-  // ketika motor benar-benar OFF.
+  // Jangan menghentikan timer saat motor aktif.
 
   if (getMotorOutput().enabled)
     return false;
 
-  if (
-      gptimer_stop(controlTimer)
-      != ESP_OK
-  ) {
-
+  if (gptimer_stop(controlTimer) != ESP_OK)
     return false;
-  }
 
   timerRunning = false;
 
-  xSemaphoreTake(
-      controlTickSemaphore,
-      0
-  );
+  xSemaphoreTake(controlTickSemaphore, 0);
 
   return true;
 }
+
 
 // ============================================================================
 // 06. PID TUNING BUTTONS
 // ============================================================================
 
 static bool pidPage(Page p) {
-
-  return
-      p == PID_TUNE ||
-      p == PID_SAVING;
+  return p == PID_TUNE || p == PID_SAVING;
 }
 
 static char pidButtons(
@@ -334,7 +286,6 @@ static char pidButtons(
     bool serialStop,
     uint32_t ms
 ) {
-
   const bool released =
       !startRaw &&
       !stopRaw &&
@@ -342,27 +293,22 @@ static char pidButtons(
       !x.stopBtn.down;
 
   if (serialStop) {
-
     x.pidGesture = PID_GESTURE_RELEASE;
-
     return 'S';
   }
 
   if (x.pidGesture == PID_GESTURE_RELEASE) {
-
     if (released)
       x.pidGesture = PID_GESTURE_IDLE;
 
     return 0;
   }
 
-  // Kedua tombol ditekan = batal.
+  // Kedua tombol = batal.
 
-  if (
-      (startRaw && stopRaw) ||
+  if ((startRaw && stopRaw) ||
       (x.pidGesture == PID_GESTURE_START && stopRaw) ||
-      (x.pidGesture == PID_GESTURE_STOP && startRaw)
-  ) {
+      (x.pidGesture == PID_GESTURE_STOP && startRaw)) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
 
@@ -371,14 +317,11 @@ static char pidButtons(
 
   if (x.pidGesture == PID_GESTURE_IDLE) {
 
-    if (
-        x.startBtn.pressed &&
+    if (x.startBtn.pressed &&
         !stopRaw &&
-        !x.stopBtn.down
-    ) {
+        !x.stopBtn.down) {
 
       x.pidGesture = PID_GESTURE_START;
-
       x.pidPressMs = ms;
 
     } else if (
@@ -386,43 +329,35 @@ static char pidButtons(
         !startRaw &&
         !x.startBtn.down
     ) {
-
       x.pidGesture = PID_GESTURE_STOP;
-
       x.pidPressMs = ms;
     }
 
     return 0;
   }
 
-  // START pendek = tambah nilai.
-  // START panjang = pindah parameter.
+  // START pendek: tambah nilai.
+  // START panjang: pindah parameter.
 
-  if (
-      x.pidGesture == PID_GESTURE_START &&
-      x.startBtn.released
-  ) {
+  if (x.pidGesture == PID_GESTURE_START &&
+      x.startBtn.released) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
 
-    return
-        uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
+    return uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
         ? '>'
         : '+';
   }
 
-  // STOP pendek = kurangi nilai.
-  // STOP panjang = simpan NVS.
+  // STOP pendek: kurangi nilai.
+  // STOP panjang: simpan NVS.
 
-  if (
-      x.pidGesture == PID_GESTURE_STOP &&
-      x.stopBtn.released
-  ) {
+  if (x.pidGesture == PID_GESTURE_STOP &&
+      x.stopBtn.released) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
 
-    return
-        uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
+    return uint32_t(ms - x.pidPressMs) >= PID_HOLD_MS
         ? 'V'
         : '-';
   }
@@ -430,16 +365,14 @@ static char pidButtons(
   return 0;
 }
 
+
 // ============================================================================
 // 07. TIMING STABILITY
 // ============================================================================
 
-static void resetTimingStability(
-    ControlCtx &x
-) {
+static void resetTimingStability(ControlCtx &x) {
 
   x.timingStable = false;
-
   x.timingTracking = false;
 }
 
@@ -450,104 +383,79 @@ static void updateTimingStability(
 ) {
 
   if (!valid) {
-
     resetTimingStability(x);
-
     return;
   }
 
   if (!x.timingTracking) {
-
     x.timingTracking = true;
-
     x.timingStableSinceMs = ms;
   }
 
   x.timingStable =
-      uint32_t(
-          ms - x.timingStableSinceMs
-      ) >= TIMING_READY_MS;
+      uint32_t(ms - x.timingStableSinceMs)
+      >= TIMING_READY_MS;
 }
 
+
 // ============================================================================
-// 08. CONTROL DIAGNOSTICS
+// 08. HARDWARE PERFORMANCE DIAGNOSTICS
 // ============================================================================
 
-static void publishDiagnostics(
-    ControlCtx &x
-) {
+static void publishDiagnostics(ControlCtx &x) {
 
   Controller &c = *x.c;
 
-  const MotorOutput output =
-      getMotorOutput();
+  MotorOutput motor = getMotorOutput();
 
   c.d.execMaxUs = x.execMaxUs;
-
   c.d.jitterMaxUs = x.jitterMaxUs;
-
   c.d.overruns = x.overruns;
-
   c.d.timingFaults = x.timingFaults;
-
   c.d.telemDropped = x.dropped;
 
-  // Hardware timer diagnostics.
+  // GPTimer.
 
   c.d.controlIntervalUs = x.intervalUs;
-
   c.d.controlExecUs = x.execUs;
-
   c.d.controlJitterUs = x.jitterUs;
 
   c.d.timerMissedTicks = x.timerMissedTicks;
-
   c.d.timerTimeouts = x.timerTimeouts;
 
   c.d.timingStable = x.timingStable;
 
   c.d.controlHzActual = x.controlHzActual;
 
-  // ADC diagnostics.
+  // ADC DMA.
 
   c.d.adcDataOK = x.adcReading.valid;
-
   c.d.adcFresh = x.adcReading.fresh;
-
   c.d.adcOverflow = x.adcReading.overflow;
-
   c.d.adcAgeUs = x.adcReading.ageUs;
 
-  c.d.adcTotalSamples =
-      x.adcReading.totalSamples;
+  c.d.adcTotalSamples = x.adcReading.totalSamples;
+  c.d.adcOverflows = x.adcReading.overflowCount;
+  c.d.adcReadErrors = x.adcReading.readErrors;
 
-  c.d.adcOverflows =
-      x.adcReading.overflowCount;
-
-  c.d.adcReadErrors =
-      x.adcReading.readErrors;
-
-  // Motor diagnostics.
+  // PWM hardware.
 
   c.d.pwmCommand = x.pwmCommand;
+  c.d.pwmApplied = motor.applied;
+  c.d.pwmHardware = motor.hardware;
+  c.d.pwmDutyPct = motor.dutyPct;
 
-  c.d.pwmApplied = output.applied;
+  c.d.motorOn = motor.enabled;
 
-  c.d.pwmHardware = output.hardware;
+  c.d.pwm = int(lroundf(motor.applied));
 
-  c.d.pwmDutyPct = output.dutyPct;
-
-  c.d.motorOn = output.enabled;
-
-  c.d.pwm = int(lroundf(output.applied));
-
-  x.pwmApplied = output.applied;
-
-  x.pwmHardware = output.hardware;
+  x.pwmApplied = motor.applied;
+  x.pwmHardware = motor.hardware;
 }
 
+
 // ============================================================================
-// 09. INITIALIZATION CORE 1
+// 09. CORE 1 INITIALIZATION
 // ============================================================================
 
 void controlInit(ControlCtx &x) {
@@ -556,19 +464,12 @@ void controlInit(ControlCtx &x) {
 
   x.c = &controller;
 
-  // Motor OFF selama startup.
-
   motorCoast();
 
   BootInfo boot = {};
 
-  // Core 1 menunggu sampai:
-  // 1. Core 0 membaca seluruh data NVS.
-  // 2. OLED selesai diinisialisasi.
-  // 3. Loading screen Kelompok C1 selesai.
-  //
-  // Selama menunggu bootQueue,
-  // ADC DMA dan GPTimer belum berjalan.
+  // Tunggu NVS dan loading screen selesai.
+  // Motor tetap OFF.
 
   xQueueReceive(
       bootQueue,
@@ -582,45 +483,32 @@ void controlInit(ControlCtx &x) {
 
   if (!setupADC() || !startADC()) {
 
-    x.c->d.status = "ADC INIT FAIL";
-
-    x.c->d.reason = "MOTOR OFF";
-
-    x.c->d.motorOn = false;
-
-    x.c->d.adcDataOK = false;
-
     motorCoast();
 
-    xQueueOverwrite(
-        telemetry,
-        &x.c->d
-    );
+    x.c->d.status = "ADC INIT FAIL";
+    x.c->d.reason = "MOTOR OFF";
+    x.c->d.motorOn = false;
+    x.c->d.adcDataOK = false;
+
+    xQueueOverwrite(telemetry, &x.c->d);
 
     return;
   }
 
-  // GPTimer juga diinisialisasi pada Core 1.
+  // GPTimer dimiliki Core 1.
 
-  if (
-      !setupControlTimer() ||
-      !startControlTimer()
-  ) {
-
-    x.c->d.status = "TIMER INIT FAIL";
-
-    x.c->d.reason = "MOTOR OFF";
-
-    x.c->d.timerOK = false;
+  if (!setupControlTimer() ||
+      !startControlTimer()) {
 
     motorCoast();
 
     stopADC();
 
-    xQueueOverwrite(
-        telemetry,
-        &x.c->d
-    );
+    x.c->d.status = "TIMER INIT FAIL";
+    x.c->d.reason = "MOTOR OFF";
+    x.c->d.timerOK = false;
+
+    xQueueOverwrite(telemetry, &x.c->d);
 
     return;
   }
@@ -628,7 +516,6 @@ void controlInit(ControlCtx &x) {
   x.timerStarted = true;
 
   x.prevUs = micros();
-
   x.nextTelemUs = x.prevUs;
 
   x.perfWindowStartUs = x.prevUs;
@@ -638,309 +525,186 @@ void controlInit(ControlCtx &x) {
   resetTimingStability(x);
 }
 
+
 // ============================================================================
-// 10. TIMER TIMEOUT PROTECTION
+// 10. HARDWARE TIMER TIMEOUT
 // ============================================================================
 
-static void handleTimerTimeout(
-    ControlCtx &x
-) {
+static void handleTimerTimeout(ControlCtx &x) {
 
   Controller &c = *x.c;
 
   ++x.timerTimeouts;
-
   ++x.timingFaults;
 
   resetTimingStability(x);
 
-  // Jangan mempertahankan PWM terakhir
-  // apabila trigger timer hilang.
+  x.startPending = false;
+  x.stopPending = false;
+  x.blocked = true;
+
+  // Flash lock hanya boleh dipegang Core 0
+  // ketika motor sudah OFF.
+
+  if (xSemaphoreTake(flashLock, 0) != pdTRUE)
+    return;
 
   motorCoast();
 
-  if (
-      xSemaphoreTake(
-          flashLock,
-          0
-      ) != pdTRUE
-  ) {
-
-    return;
-  }
-
   c.nowMs = millis();
 
-  if (
-      c.motionPage() ||
-      c.d.page == SETTLING
-  ) {
-
-    c.fail(
-        "TIMER TIMEOUT",
-        true
-    );
-  }
+  if (c.motionPage() || c.d.page == SETTLING)
+    c.fail("TIMER TIMEOUT", true);
 
   c.brakeUntil = 0;
 
   c.d.pwm = 0;
-
   c.d.motorOn = false;
-
   c.d.timerOK = false;
-
   c.d.ready = false;
 
   c.readyTracking = false;
 
   c.d.status = "TIMER TIMEOUT";
-
   c.d.reason = "WAIT TIMER";
 
-  c.d.thetaOK = false;
+  c.est.reset(c.nowMs);
+  c.est.rawOK = false;
 
+  c.d.thetaOK = false;
   c.d.rawOK = false;
 
   x.adcReading.valid = false;
-
   x.adcReading.fresh = false;
-
   x.adcReading.ageUs = UINT32_MAX;
 
   x.pwmCommand = 0;
 
   x.controlHzActual = 0;
 
-  x.blocked = true;
-
-  x.startPending = false;
-
-  x.stopPending = false;
+  x.perfWindowStartUs = micros();
+  x.perfWindowCycles = 0;
 
   xQueueReset(commands);
 
   publishDiagnostics(x);
 
-  xQueueOverwrite(
-      telemetry,
-      &c.d
-  );
+  xQueueOverwrite(telemetry, &c.d);
 
   xSemaphoreGive(flashLock);
 }
 
+
 // ============================================================================
-// 11. CONTROL CYCLE
+// 11. RECOVERY AFTER NVS WRITE
 // ============================================================================
 
-void controlStep(ControlCtx &x) {
-
-  Controller &c = *x.c;
-
-  if (!x.timerStarted) {
-
-    motorCoast();
-
-    vTaskDelay(
-        pdMS_TO_TICKS(100)
-    );
-
-    return;
-  }
-
-  // --------------------------------------------------------------------------
-  // WAIT HARDWARE TIMER
-  // --------------------------------------------------------------------------
-
-  if (
-      xSemaphoreTake(
-          controlTickSemaphore,
-          pdMS_TO_TICKS(
-              CONTROL_WAKE_TIMEOUT_MS
-          )
-      ) != pdTRUE
-  ) {
-
-    handleTimerTimeout(x);
-
-    return;
-  }
-
-  TimerSnapshot trigger =
-      getTimerSnapshot();
-
-  uint32_t elapsedTicks =
-      trigger.sequence -
-      x.lastTimerSequence;
-
-  // Jangan melakukan catch-up PID
-  // berturut-turut.
-
-  if (elapsedTicks == 0)
-    return;
-
-  x.lastTimerSequence =
-      trigger.sequence;
-
-  if (elapsedTicks > 1) {
-
-    x.timerMissedTicks +=
-        elapsedTicks - 1;
-  }
-
-  uint32_t now = micros();
-
-  uint32_t ms = millis();
-
-  uint32_t interval =
-      now - x.prevUs;
-
-  x.prevUs = now;
-
-  float dt =
-      interval * 1e-6f;
-
-  x.intervalUs = interval;
-
-  x.jitterUs =
-      interval > SAMPLE_US
-      ? interval - SAMPLE_US
-      : SAMPLE_US - interval;
-
-  if (x.jitterUs > x.jitterMaxUs)
-    x.jitterMaxUs = x.jitterUs;
-
-  // --------------------------------------------------------------------------
-  // FLASH INTERLOCK
-  // --------------------------------------------------------------------------
-
-  if (
-      xSemaphoreTake(
-          flashLock,
-          0
-      ) != pdTRUE
-  ) {
-
-    resetTimingStability(x);
-
-    x.startPending = false;
-
-    x.stopPending = false;
-
-    x.blocked = true;
-
-    return;
-  }
-
-  // --------------------------------------------------------------------------
-  // RECOVERY AFTER NVS WRITE
-  // --------------------------------------------------------------------------
+static bool recoverAfterFlash(ControlCtx &x) {
 
   static uint32_t lastFlashEpoch = 0;
 
-  bool adcRestarted = false;
+  if (lastFlashEpoch == flashEpoch)
+    return false;
 
-  if (lastFlashEpoch != flashEpoch) {
+  lastFlashEpoch = flashEpoch;
 
-    lastFlashEpoch = flashEpoch;
+  Controller &c = *x.c;
 
-    motorCoast();
+  // NVS write hanya diperbolehkan saat motor OFF.
 
-    adcRestarted = true;
+  motorCoast();
 
-    bool ok = resetADCBuffer();
+  bool ok = resetADCBuffer();
 
-    if (ok && !adcRunning())
-      ok = startADC();
+  if (ok && !adcRunning())
+    ok = startADC();
 
-    if (!ok)
-      c.d.status = "ADC RESET FAIL";
+  if (!ok)
+    c.d.status = "ADC RESET FAIL";
 
-    resetTimingStability(x);
+  resetTimingStability(x);
 
-    c.est.reset(ms);
+  c.est.reset(millis());
+  c.est.rawOK = false;
 
-    c.posPrevOK = false;
+  c.posPrevOK = false;
+  c.readyTracking = false;
 
-    c.readyTracking = false;
+  c.d.ready = false;
+  c.d.thetaOK = false;
+  c.d.rawOK = false;
+  c.d.timerOK = false;
 
-    c.d.ready = false;
+  x.adcReading = {};
 
-    x.startPending = false;
+  x.pwmCommand = 0;
 
-    x.stopPending = false;
+  x.adcInvalidCycles = 0;
+  x.adcStaleCycles = 0;
 
-    x.blocked = true;
+  x.startPending = false;
+  x.stopPending = false;
+  x.blocked = true;
 
-    xQueueReset(commands);
-  }
+  // Jangan mengeksekusi START yang tertunda
+  // selama operasi flash.
 
-  // --------------------------------------------------------------------------
-  // BUTTON AND SERIAL STOP
-  // --------------------------------------------------------------------------
+  xQueueReset(commands);
 
-  bool startRaw =
-      digitalRead(BTN_START) == LOW;
+  // Sinkronisasi kembali dengan GPTimer.
 
-  bool stopRaw =
-      digitalRead(BTN_STOP) == LOW;
+  xSemaphoreTake(controlTickSemaphore, 0);
 
-  bool serialStop =
-      ulTaskNotifyTake(
-          pdTRUE,
-          0
-      ) > 0;
+  TimerSnapshot trigger = getTimerSnapshot();
 
-  if (
-      (stopRaw || serialStop) &&
-      c.motionPage()
-  ) {
+  x.lastTimerSequence = trigger.sequence;
+  x.prevUs = micros();
 
-    if (!motorDrive(0)) {
+  x.nextTelemUs = x.prevUs;
 
-      c.nowMs = ms;
+  publishDiagnostics(x);
 
-      c.fail("PWM BRAKE FAIL");
+  xQueueOverwrite(telemetry, &c.d);
 
-      motorCoast();
-    }
-  }
+  return true;
+}
+
+
+// ============================================================================
+// 12. NORMAL BUTTON PROCESSING
+// ============================================================================
+
+static char processButtons(
+    ControlCtx &x,
+    bool startRaw,
+    bool stopRaw,
+    bool serialStop,
+    uint32_t ms
+) {
+
+  Controller &c = *x.c;
 
   x.startBtn.update(startRaw, ms);
-
   x.stopBtn.update(stopRaw, ms);
 
-  if (
-      !x.armed &&
+  if (!x.armed &&
       !startRaw &&
       !stopRaw &&
       !x.startBtn.down &&
       !x.stopBtn.down &&
-      ms >= DEBOUNCE_MS
-  ) {
+      ms >= DEBOUNCE_MS) {
 
     x.armed = true;
   }
 
   char cmd = 0;
 
-  xQueueReceive(
-      commands,
-      &cmd,
-      0
-  );
+  xQueueReceive(commands, &cmd, 0);
 
-  const Page before = c.d.page;
+  if (pidPage(c.d.page)) {
 
-  // --------------------------------------------------------------------------
-  // PID TUNING GESTURES
-  // --------------------------------------------------------------------------
+    cmd = c.d.page == PID_TUNE
 
-  if (pidPage(before)) {
-
-    cmd =
-        before == PID_TUNE
         ? pidButtons(
             x,
             startRaw,
@@ -948,30 +712,18 @@ void controlStep(ControlCtx &x) {
             serialStop,
             ms
           )
+
         : 0;
 
     x.startPending = false;
-
     x.stopPending = false;
 
     xQueueReset(commands);
 
   } else if (
-
       serialStop ||
-
-      (
-          stopRaw &&
-          c.d.page != MENU &&
-          !x.blocked
-      ) ||
-
-      (
-          stopRaw &&
-          startRaw &&
-          !x.blocked
-      )
-
+      (stopRaw && c.d.page != MENU && !x.blocked) ||
+      (stopRaw && startRaw && !x.blocked)
   ) {
 
     cmd = 'S';
@@ -979,7 +731,6 @@ void controlStep(ControlCtx &x) {
     x.blocked = true;
 
     x.startPending = false;
-
     x.stopPending = false;
 
     xQueueReset(commands);
@@ -990,70 +741,51 @@ void controlStep(ControlCtx &x) {
       cmd = 0;
 
     x.startPending = false;
-
     x.stopPending = false;
 
-    if (
-        !startRaw &&
+    if (!startRaw &&
         !stopRaw &&
         !x.startBtn.down &&
-        !x.stopBtn.down
-    ) {
+        !x.stopBtn.down) {
 
       x.blocked = false;
     }
 
   } else if (x.armed) {
 
-    if (
-        x.startBtn.pressed &&
+    if (x.startBtn.pressed &&
         !stopRaw &&
-        !x.stopBtn.down
-    ) {
+        !x.stopBtn.down) {
 
       x.startPending = true;
     }
 
-    if (
-        x.stopBtn.pressed &&
+    if (x.stopBtn.pressed &&
         c.d.page == MENU &&
         !startRaw &&
-        !x.startBtn.down
-    ) {
+        !x.startBtn.down) {
 
       x.stopPending = true;
     }
 
-    if (
-        x.stopBtn.released &&
-        x.stopPending
-    ) {
+    if (x.stopBtn.released &&
+        x.stopPending) {
 
       x.stopPending = false;
 
       cmd = 'N';
     }
 
-    if (
-        x.startBtn.released &&
-        x.startPending
-    ) {
+    if (x.startBtn.released &&
+        x.startPending) {
 
       x.startPending = false;
 
-      if (
-          !stopRaw &&
-          !x.stopBtn.down
-      ) {
-
+      if (!stopRaw && !x.stopBtn.down)
         cmd = 'A';
-      }
     }
 
-    if (
-        stopRaw ||
-        x.stopBtn.down
-    ) {
+    if (stopRaw || x.stopBtn.down) {
 
       x.startPending = false;
 
@@ -1066,17 +798,221 @@ void controlStep(ControlCtx &x) {
     cmd = 0;
   }
 
+  return cmd;
+}
+
+
+// ============================================================================
+// 13. TELEMETRY PUBLICATION
+// ============================================================================
+
+static void publishTelemetry(
+    ControlCtx &x,
+    const Sample &s,
+    uint32_t now
+) {
+
+  Controller &c = *x.c;
+
+  if (!telemQueue ||
+      int32_t(now - x.nextTelemUs) < 0)
+    return;
+
+  uint32_t behind = now - x.nextTelemUs;
+
+  x.nextTelemUs +=
+      (behind / TELEM_US + 1u) * TELEM_US;
+
+  TelemRow r = {};
+
+  r.seq = x.seq;
+  r.us = now;
+
+  r.page = c.d.page;
+  r.menu = c.d.menu;
+  r.phase = c.d.swPhase;
+
+  r.flags =
+
+      (c.d.thetaOK ? F_THETA : 0) |
+
+      (c.d.rawOK ? F_RAW : 0) |
+
+      (c.d.referenced ? F_REF : 0) |
+
+      (s.encOK ? F_ENC : 0) |
+
+      (s.timingOK && c.d.timerOK ? F_TIME : 0) |
+
+      (c.d.calibrated ? F_CAL : 0) |
+
+      (c.d.trackOK ? F_TRACK : 0) |
+
+      (c.d.motorOn ? F_MOTOR : 0);
+
+  r.adc = s.adc;
+  r.count = s.count;
+
+  // PWM aktual setelah kuantisasi hardware.
+
+  r.pwm = c.d.pwm;
+
+  r.exc = c.d.exc;
+
+  r.theta = c.d.thetaOK ? c.d.theta : NAN;
+
+  r.omega = c.d.omega;
+
+  r.raw = c.d.rawOK ? c.d.rawTheta : NAN;
+
+  r.pos = c.d.pos;
+  r.vel = c.d.vel;
+
+  r.u = c.d.rawPWM;
+
+  r.target = c.d.angleTarget;
+  r.energy = c.d.energy;
+  r.dtMs = c.d.dtMs;
+
+  if (xQueueSend(telemQueue, &r, 0) != pdTRUE)
+    ++x.dropped;
+
+  ++x.seq;
+}
+
+
+// ============================================================================
+// 14. REAL-TIME CONTROL CYCLE - CORE 1
+// ============================================================================
+
+void controlStep(ControlCtx &x) {
+
+  Controller &c = *x.c;
+
+  if (!x.timerStarted) {
+
+    motorCoast();
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    return;
+  }
+
   // --------------------------------------------------------------------------
-  // ADC DMA ACQUISITION
+  // WAIT GPTIMER INTERRUPT
   // --------------------------------------------------------------------------
 
-  x.adcReading =
-      readADCContinuous();
+  if (xSemaphoreTake(
+          controlTickSemaphore,
+          pdMS_TO_TICKS(CONTROL_WAKE_TIMEOUT_MS)
+      ) != pdTRUE) {
+
+    handleTimerTimeout(x);
+
+    return;
+  }
+
+  TimerSnapshot trigger = getTimerSnapshot();
+
+  uint32_t elapsedTicks =
+      trigger.sequence - x.lastTimerSequence;
+
+  if (elapsedTicks == 0)
+    return;
+
+  x.lastTimerSequence = trigger.sequence;
+
+  // Tidak menjalankan PID catch-up secara berturut-turut.
+
+  if (elapsedTicks > 1)
+    x.timerMissedTicks += elapsedTicks - 1;
+
+  uint32_t now = micros();
+  uint32_t ms = millis();
+
+  uint32_t interval = now - x.prevUs;
+
+  x.prevUs = now;
+
+  float dt = interval * 1e-6f;
+
+  x.intervalUs = interval;
+
+  x.jitterUs = interval > SAMPLE_US
+
+      ? interval - SAMPLE_US
+
+      : SAMPLE_US - interval;
+
+  if (x.jitterUs > x.jitterMaxUs)
+    x.jitterMaxUs = x.jitterUs;
+
+  // --------------------------------------------------------------------------
+  // FLASH INTERLOCK
+  // --------------------------------------------------------------------------
+
+  if (xSemaphoreTake(flashLock, 0) != pdTRUE) {
+
+    resetTimingStability(x);
+
+    x.startPending = false;
+    x.stopPending = false;
+    x.blocked = true;
+
+    return;
+  }
+
+  // Recovery dilakukan pada siklus tersendiri
+  // agar operasi reset ADC tidak mengganggu PID.
+
+  if (recoverAfterFlash(x)) {
+
+    xSemaphoreGive(flashLock);
+
+    return;
+  }
+
+  // --------------------------------------------------------------------------
+  // IMMEDIATE STOP
+  // --------------------------------------------------------------------------
+
+  bool startRaw = digitalRead(BTN_START) == LOW;
+  bool stopRaw = digitalRead(BTN_STOP) == LOW;
+
+  bool serialStop =
+      ulTaskNotifyTake(pdTRUE, 0) > 0;
+
+  if ((stopRaw || serialStop) && c.motionPage()) {
+
+    if (!motorDrive(0)) {
+
+      c.nowMs = ms;
+
+      c.fail("PWM BRAKE FAIL");
+
+      motorCoast();
+    }
+  }
+
+  const Page before = c.d.page;
+
+  char cmd = processButtons(
+      x,
+      startRaw,
+      stopRaw,
+      serialStop,
+      ms
+  );
+
+  // --------------------------------------------------------------------------
+  // ACQUIRE ADC DMA
+  // --------------------------------------------------------------------------
+
+  x.adcReading = readADCContinuous();
 
   if (x.adcReading.valid) {
 
     x.adcInvalidCycles = 0;
-
     x.adcStaleCycles = 0;
 
   } else {
@@ -1087,20 +1023,23 @@ void controlStep(ControlCtx &x) {
       ++x.adcStaleCycles;
   }
 
-  // Reset ADC hanya ketika motor OFF.
+  // --------------------------------------------------------------------------
+  // ADC RECOVERY
+  // --------------------------------------------------------------------------
 
-  if (
-      (
-          x.adcReading.overflow ||
-          !adcRunning() ||
-          x.adcInvalidCycles >= 4
-      ) &&
+  bool adcRestarted = false;
+
+  if ((x.adcReading.overflow ||
+       !adcRunning() ||
+       x.adcInvalidCycles >= 4) &&
+
       !c.motorActive(ms) &&
-      !getMotorOutput().enabled &&
-      !adcRestarted
-  ) {
+
+      !getMotorOutput().enabled) {
 
     adcRestarted = true;
+
+    motorCoast();
 
     bool ok = resetADCBuffer();
 
@@ -1111,16 +1050,22 @@ void controlStep(ControlCtx &x) {
       c.d.status = "ADC RECOVERY FAIL";
 
     x.adcInvalidCycles = 0;
+    x.adcStaleCycles = 0;
 
     x.adcReading.valid = false;
-
     x.adcReading.fresh = false;
+    x.adcReading.ageUs = UINT32_MAX;
 
     resetTimingStability(x);
 
     c.est.reset(ms);
+    c.est.rawOK = false;
 
+    c.posPrevOK = false;
     c.readyTracking = false;
+
+    if (cmd == 'A')
+      cmd = 0;
   }
 
   // --------------------------------------------------------------------------
@@ -1129,30 +1074,26 @@ void controlStep(ControlCtx &x) {
 
   Sample s = {};
 
-  s.adc =
-      x.adcReading.valid
+  s.adc = x.adcReading.valid
       ? x.adcReading.value
       : -1;
 
   s.encOK =
+
       encoder != nullptr &&
+
       pcnt_unit_get_count(
           encoder,
           &s.count
       ) == ESP_OK;
 
   s.dt = dt;
-
   s.ms = ms;
-
   s.us = now;
 
   s.adcDataOK = x.adcReading.valid;
-
   s.adcFresh = x.adcReading.fresh;
-
   s.adcOverflow = x.adcReading.overflow;
-
   s.adcAgeUs = x.adcReading.ageUs;
 
   s.missedTicks = x.timerMissedTicks;
@@ -1166,34 +1107,54 @@ void controlStep(ControlCtx &x) {
       digitalRead(LIMIT_R) == LOW;
 
   // --------------------------------------------------------------------------
-  // TIMING VALIDATION
+  // GPTIMER VALIDATION
   // --------------------------------------------------------------------------
 
   bool intervalOK =
+
+      isfinite(dt) &&
+
       dt >= DT_MIN &&
+
       dt <= DT_MAX;
 
   bool alarmOK =
+
       elapsedTicks == 1 &&
-      uint32_t(
-          now - trigger.timestampUs
-      ) < CONTROL_DEADLINE_US;
+
+      uint32_t(now - trigger.timestampUs)
+      < CONTROL_DEADLINE_US;
 
   s.timerOK = alarmOK;
 
   s.timingOK =
+
       intervalOK &&
+
       alarmOK &&
+
       !adcRestarted;
 
   if (!intervalOK || !alarmOK)
     ++x.timingFaults;
 
+  // Hardware ADC yang valid tetap diperbolehkan
+  // meskipun pendulum berada pada sektor buta.
+
   updateTimingStability(
+
       x,
+
       s.timingOK &&
+
       s.adcDataOK &&
+
+      s.adcFresh &&
+
+      !s.adcOverflow &&
+
       s.encOK,
+
       ms
   );
 
@@ -1202,39 +1163,26 @@ void controlStep(ControlCtx &x) {
   c.d.timerOK = s.timerOK;
 
   // --------------------------------------------------------------------------
-  // PARAMETER UPDATE INTERLOCK
+  // PARAMETER UPDATE
   // --------------------------------------------------------------------------
 
-  Params np;
+  Params np = {};
 
   bool guard =
-      xSemaphoreTake(
-          paramGuard,
-          0
-      ) == pdTRUE;
+      xSemaphoreTake(paramGuard, 0) == pdTRUE;
 
   if (guard) {
 
-    if (
-        xQueueReceive(
-            paramQueue,
-            &np,
-            0
-        ) == pdTRUE
-    ) {
-
+    if (xQueueReceive(paramQueue, &np, 0) == pdTRUE)
       c.setParams(np);
-    }
 
   } else if (
 
       cmd == 'P' ||
 
-      (
-          cmd == 'A' &&
-          c.d.page == MENU &&
-          c.d.menu == MODE_PID
-      )
+      (cmd == 'A' &&
+       c.d.page == MENU &&
+       c.d.menu == MODE_PID)
 
   ) {
 
@@ -1249,30 +1197,24 @@ void controlStep(ControlCtx &x) {
 
   PidTuneResult pidResult = {};
 
-  if (
-      xQueueReceive(
+  if (xQueueReceive(
           pidSaveResultQueue,
           &pidResult,
           0
       ) == pdTRUE &&
-      c.d.page == PID_SAVING
-  ) {
 
-    if (
-        pidResult.ok &&
-        paramsValid(pidResult.params)
-    ) {
+      c.d.page == PID_SAVING) {
+
+    if (pidResult.ok &&
+        paramsValid(pidResult.params)) {
 
       c.setParams(pidResult.params);
 
       c.d.pidKp = c.P.kp;
-
       c.d.pidKi = c.P.ki;
-
       c.d.pidKd = c.P.kd;
 
       c.d.page = MENU;
-
       c.d.menu = MODE_PID;
 
       c.d.status = "PID SAVED";
@@ -1287,7 +1229,6 @@ void controlStep(ControlCtx &x) {
     cmd = 0;
 
     x.pidGesture = PID_GESTURE_RELEASE;
-
     x.blocked = true;
 
     xQueueReset(commands);
@@ -1299,13 +1240,11 @@ void controlStep(ControlCtx &x) {
 
   StorageResult result = {};
 
-  if (
-      xQueueReceive(
+  if (xQueueReceive(
           saveResultQueue,
           &result,
           0
-      ) == pdTRUE
-  ) {
+      ) == pdTRUE) {
 
     c.saved(result);
 
@@ -1313,134 +1252,45 @@ void controlStep(ControlCtx &x) {
   }
 
   // --------------------------------------------------------------------------
-  // HARDWARE SAFETY BEFORE CONTROLLER
+  // EXECUTE ORIGINAL V8 CONTROLLER
   // --------------------------------------------------------------------------
 
-  c.nowMs = ms;
-
-  if (
-      c.motionPage() &&
-      !s.adcDataOK
-  ) {
-
-    c.fail(
-        s.adcOverflow
-        ? "ADC DMA OVERFLOW"
-        : "ADC DATA INVALID"
-    );
-
-    cmd = 0;
-
-    x.blocked = true;
-
-    xQueueReset(commands);
-  }
-
-  // START yang menyebabkan gerakan
-  // harus menunggu timing stabil.
-
-  const char *startBlocked = nullptr;
-
-  if (
-      cmd == 'A' &&
-      (
-          c.d.page == CONFIRM ||
-          c.d.page == LIVE
-      )
-  ) {
-
-    if (!s.timingStable) {
-
-      startBlocked =
-          !s.adcDataOK
-          ? "WAIT ADC DMA"
-          : "WAIT TIMING";
-
-      cmd = 0;
-
-    } else if (!s.encOK) {
-
-      startBlocked = "ENC ERROR";
-
-      cmd = 0;
-    }
-  }
-
-  // Jangan merekam data kalibrasi
-  // dari ADC yang tidak valid.
-
-  if (
-      cmd == 'A' &&
-      c.d.page == CAL_ANGLE &&
-      !s.adcDataOK
-  ) {
-
-    cmd = 0;
-
-    startBlocked = "WAIT ADC DMA";
-  }
-
-  // --------------------------------------------------------------------------
-  // EXECUTE CONTROLLER
-  // --------------------------------------------------------------------------
+  // Controller V8.1/V9.1 menangani:
+  //
+  // - State machine
+  // - Syarat START
+  // - Kalibrasi
+  // - Homing
+  // - Cascade PID
+  // - Automatic Trim
+  // - Energy-Based Swing
+  // - Swing Recovery
+  // - Validasi hardware
+  //
+  // Tidak ada algoritma PID tambahan di sini.
 
   c.tick(s, cmd);
-
-  if (startBlocked) {
-
-    c.d.status = startBlocked;
-
-    c.d.reason = startBlocked;
-
-    c.d.ready = false;
-  }
-
-  if (c.motionPage()) {
-
-    if (!s.adcDataOK) {
-
-      c.fail("ADC DATA INVALID");
-
-    } else if (!s.timingOK) {
-
-      c.fail("TIMING FAULT");
-
-    } else if (!s.timingStable) {
-
-      c.fail("TIMING NOT STABLE");
-
-    } else if (!s.encOK) {
-
-      c.fail("ENC ERROR", true);
-    }
-  }
 
   // --------------------------------------------------------------------------
   // PID SAVE REQUEST
   // --------------------------------------------------------------------------
 
-  if (
-      before != PID_SAVING &&
-      c.d.page == PID_SAVING
-  ) {
+  if (before != PID_SAVING &&
+      c.d.page == PID_SAVING) {
 
     Params candidate = c.P;
 
     candidate.kp = c.d.pidKp;
-
     candidate.ki = c.d.pidKi;
-
     candidate.kd = c.d.pidKd;
 
-    if (
-        !paramsValid(candidate) ||
+    if (!paramsValid(candidate) ||
 
         xQueueSend(
             pidSaveQueue,
             &candidate,
             0
-        ) != pdTRUE
-    ) {
+        ) != pdTRUE) {
 
       c.d.page = PID_TUNE;
 
@@ -1448,20 +1298,15 @@ void controlStep(ControlCtx &x) {
     }
   }
 
-  if (
-      before != c.d.page &&
-      (
-          pidPage(before) ||
-          pidPage(c.d.page)
-      )
-  ) {
+  if (before != c.d.page &&
+
+      (pidPage(before) ||
+       pidPage(c.d.page))) {
 
     x.pidGesture = PID_GESTURE_RELEASE;
 
     x.startPending = false;
-
     x.stopPending = false;
-
     x.blocked = true;
 
     xQueueReset(commands);
@@ -1475,13 +1320,11 @@ void controlStep(ControlCtx &x) {
 
     c.saveRequested = false;
 
-    if (
-        xQueueSend(
+    if (xQueueSend(
             saveQueue,
             &c.d.draft,
             0
-        ) != pdTRUE
-    ) {
+        ) != pdTRUE) {
 
       c.d.page = MENU;
 
@@ -1490,7 +1333,7 @@ void controlStep(ControlCtx &x) {
   }
 
   // --------------------------------------------------------------------------
-  // IMMEDIATE STOP CHECK
+  // FINAL STOP CHECK
   // --------------------------------------------------------------------------
 
   bool stopHeld =
@@ -1501,32 +1344,22 @@ void controlStep(ControlCtx &x) {
 
       digitalRead(BTN_STOP) == LOW ||
 
-      ulTaskNotifyTake(
-          pdTRUE,
-          0
-      ) > 0;
+      ulTaskNotifyTake(pdTRUE, 0) > 0;
 
-  if (
-      stopHeld &&
-      c.motionPage()
-  ) {
-
+  if (stopHeld && c.motionPage())
     c.stop();
-  }
 
   // --------------------------------------------------------------------------
-  // DEADLINE CHECK BEFORE PWM
+  // DEADLINE CHECK BEFORE MOTOR OUTPUT
   // --------------------------------------------------------------------------
 
   bool deadlineMissed =
 
       uint32_t(
-          micros() -
-          trigger.timestampUs
+          micros() - trigger.timestampUs
       ) >= CONTROL_DEADLINE_US ||
 
-      getTimerSnapshot().sequence !=
-      trigger.sequence;
+      getTimerSnapshot().sequence != trigger.sequence;
 
   if (deadlineMissed) {
 
@@ -1534,9 +1367,15 @@ void controlStep(ControlCtx &x) {
 
     resetTimingStability(x);
 
-    if (c.motionPage())
-      c.fail("CONTROL DEADLINE");
+    c.d.timerOK = false;
 
+    if (c.motionPage() ||
+        c.d.page == SETTLING) {
+
+      c.fail("CONTROL DEADLINE");
+    }
+
+    c.readyTracking = false;
     c.d.ready = false;
   }
 
@@ -1544,17 +1383,18 @@ void controlStep(ControlCtx &x) {
   // MOTOR OUTPUT
   // --------------------------------------------------------------------------
 
-  x.pwmCommand =
-      c.preciseValid
-      ? c.precisePwm
-      : float(c.d.pwm);
+  // Output float dari controller langsung
+  // dikonversi menjadi PWM 11-bit.
+  //
+  // Tidak ada minimum PWM paksa.
+  // Tidak ada deadband tambahan.
+  // Tidak ada perubahan algoritma PID.
 
-  bool active =
-      c.motorActive(ms);
+  x.pwmCommand = 0;
+
+  bool active = c.motorActive(ms);
 
   if (!active) {
-
-    c.d.pwm = 0;
 
     motorCoast();
 
@@ -1568,7 +1408,7 @@ void controlStep(ControlCtx &x) {
 
   ) {
 
-    c.d.pwm = 0;
+    // Active brake.
 
     if (!motorDrive(0)) {
 
@@ -1579,8 +1419,11 @@ void controlStep(ControlCtx &x) {
 
   } else {
 
-    // Minimum PWM dan proteksi arah
-    // ditangani controller.cpp.
+    x.pwmCommand = c.preciseValid
+
+        ? c.precisePwm
+
+        : float(c.d.pwm);
 
     if (!motorDrive(x.pwmCommand)) {
 
@@ -1591,27 +1434,25 @@ void controlStep(ControlCtx &x) {
   }
 
   // --------------------------------------------------------------------------
-  // DEADLINE CHECK AFTER PWM
+  // DEADLINE CHECK AFTER MOTOR OUTPUT
   // --------------------------------------------------------------------------
 
   bool lateAfterOutput =
 
       uint32_t(
-          micros() -
-          trigger.timestampUs
+          micros() - trigger.timestampUs
       ) >= CONTROL_DEADLINE_US ||
 
-      getTimerSnapshot().sequence !=
-      trigger.sequence;
+      getTimerSnapshot().sequence != trigger.sequence;
 
-  if (
-      lateAfterOutput &&
-      !deadlineMissed
-  ) {
+  if (lateAfterOutput && !deadlineMissed) {
 
     ++x.overruns;
 
     resetTimingStability(x);
+
+    c.d.timerOK = false;
+    c.d.ready = false;
 
     if (c.motionPage()) {
 
@@ -1620,12 +1461,10 @@ void controlStep(ControlCtx &x) {
       if (!motorDrive(0))
         motorCoast();
     }
-
-    c.d.ready = false;
   }
 
   // --------------------------------------------------------------------------
-  // CONTROL FREQUENCY MEASUREMENT
+  // ACTUAL CONTROL FREQUENCY
   // --------------------------------------------------------------------------
 
   ++x.perfWindowCycles;
@@ -1638,7 +1477,9 @@ void controlStep(ControlCtx &x) {
     x.controlHzActual =
 
         float(x.perfWindowCycles) *
+
         1000000.0f /
+
         float(perfElapsed);
 
     x.perfWindowStartUs = now;
@@ -1646,118 +1487,8 @@ void controlStep(ControlCtx &x) {
     x.perfWindowCycles = 0;
   }
 
-  x.execUs =
-      micros() - now;
-
-  if (x.execUs > x.execMaxUs)
-    x.execMaxUs = x.execUs;
-
-  publishDiagnostics(x);
-
   // --------------------------------------------------------------------------
-  // SERIAL TELEMETRY - 200 HZ
-  // --------------------------------------------------------------------------
-
-  if (
-      telemQueue &&
-      int32_t(
-          now - x.nextTelemUs
-      ) >= 0
-  ) {
-
-    uint32_t behind =
-        now - x.nextTelemUs;
-
-    x.nextTelemUs +=
-
-        (
-            behind / TELEM_US + 1u
-        ) * TELEM_US;
-
-    TelemRow r = {};
-
-    r.seq = x.seq;
-
-    r.us = now;
-
-    r.page = c.d.page;
-
-    r.menu = c.d.menu;
-
-    r.phase = c.d.swPhase;
-
-    r.flags =
-
-        (c.d.thetaOK ? F_THETA : 0) |
-
-        (c.d.rawOK ? F_RAW : 0) |
-
-        (c.d.referenced ? F_REF : 0) |
-
-        (s.encOK ? F_ENC : 0) |
-
-        (
-            s.timingOK &&
-            !deadlineMissed &&
-            !lateAfterOutput
-            ? F_TIME
-            : 0
-        ) |
-
-        (c.d.calibrated ? F_CAL : 0) |
-
-        (c.d.trackOK ? F_TRACK : 0) |
-
-        (c.d.motorOn ? F_MOTOR : 0);
-
-    r.adc = s.adc;
-
-    r.count = s.count;
-
-    r.pwm = c.d.pwm;
-
-    r.exc = c.d.exc;
-
-    r.theta =
-        c.d.thetaOK
-        ? c.d.theta
-        : NAN;
-
-    r.omega = c.d.omega;
-
-    r.raw =
-        c.d.rawOK
-        ? c.d.rawTheta
-        : NAN;
-
-    r.pos = c.d.pos;
-
-    r.vel = c.d.vel;
-
-    r.u = c.d.rawPWM;
-
-    r.target = c.d.angleTarget;
-
-    r.energy = c.d.energy;
-
-    r.dtMs = c.d.dtMs;
-
-    if (
-        xQueueSend(
-            telemQueue,
-            &r,
-            0
-        ) != pdTRUE
-    ) {
-
-      ++x.dropped;
-    }
-
-    ++x.seq;
-  }
-
-  // --------------------------------------------------------------------------
-  // FINAL PERFORMANCE DIAGNOSTICS
+  // UPDATE DIAGNOSTICS AND TELEMETRY
   // --------------------------------------------------------------------------
 
   x.execUs = micros() - now;
@@ -1765,25 +1496,29 @@ void controlStep(ControlCtx &x) {
   if (x.execUs > x.execMaxUs)
     x.execMaxUs = x.execUs;
 
-  // Cek overhead telemetri.
+  publishDiagnostics(x);
 
-  if (
-      !deadlineMissed &&
+  publishTelemetry(x, s, now);
+
+  // Periksa overhead publikasi telemetri.
+
+  if (!deadlineMissed &&
       !lateAfterOutput &&
+
       (
           uint32_t(
-              micros() -
-              trigger.timestampUs
+              micros() - trigger.timestampUs
           ) >= CONTROL_DEADLINE_US ||
 
-          getTimerSnapshot().sequence !=
-          trigger.sequence
-      )
-  ) {
+          getTimerSnapshot().sequence != trigger.sequence
+      )) {
 
     ++x.overruns;
 
     resetTimingStability(x);
+
+    c.d.timerOK = false;
+    c.d.ready = false;
 
     if (c.motionPage()) {
 
@@ -1794,23 +1529,31 @@ void controlStep(ControlCtx &x) {
     }
   }
 
+  x.execUs = micros() - now;
+
+  if (x.execUs > x.execMaxUs)
+    x.execMaxUs = x.execUs;
+
   publishDiagnostics(x);
 
-  xQueueOverwrite(
-      telemetry,
-      &c.d
-  );
+  xQueueOverwrite(telemetry, &c.d);
+
+  // --------------------------------------------------------------------------
+  // RELEASE MUTEX
+  // --------------------------------------------------------------------------
 
   if (guard)
     xSemaphoreGive(paramGuard);
 
   xSemaphoreGive(flashLock);
 
-  // Siklus berikutnya menunggu GPTimer.
+  // Tidak menggunakan delay untuk menentukan
+  // periode PID. Siklus berikutnya menunggu GPTimer.
 }
 
+
 // ============================================================================
-// 12. CONTROL TASK ENTRY - CORE 1
+// 15. CONTROL TASK ENTRY - CORE 1
 // ============================================================================
 
 void controlTask(void *) {
@@ -1819,14 +1562,13 @@ void controlTask(void *) {
 
   controlInit(x);
 
-  for (;;) {
-
+  for (;;)
     controlStep(x);
-  }
 }
 
+
 // ============================================================================
-// 13. CORE 0 - PARAMETER AND SERIAL INTERFACE
+// 16. SERIAL PARAMETER INTERFACE - CORE 0
 // ============================================================================
 
 void printParams(const Params &p) {
@@ -1839,12 +1581,10 @@ void printParams(const Params &p) {
       "P"
   );
 
-  for (
-      int i = 0;
-      i < PTAB_N &&
-      n < int(sizeof(b)) - 24;
-      ++i
-  ) {
+  for (int i = 0;
+       i < PTAB_N &&
+       n < int(sizeof(b)) - 24;
+       ++i) {
 
     n += snprintf(
 
@@ -1856,9 +1596,7 @@ void printParams(const Params &p) {
 
         PTAB[i].name,
 
-        double(
-            p.*(PTAB[i].field)
-        )
+        double(p.*(PTAB[i].field))
     );
   }
 
@@ -1892,18 +1630,13 @@ void printHelp() {
 
 void sendCommand(char c) {
 
-  if (commands) {
-
-    xQueueSend(
-        commands,
-        &c,
-        0
-    );
-  }
+  if (commands)
+    xQueueSend(commands, &c, 0);
 }
 
+
 // ============================================================================
-// 14. SAFE NVS WRITE
+// 17. SAFE NVS OPERATION
 // ============================================================================
 
 static bool beginIdleWrite(
@@ -1911,15 +1644,8 @@ static bool beginIdleWrite(
     bool pid = false
 ) {
 
-  if (
-      xSemaphoreTake(
-          flashLock,
-          0
-      ) != pdTRUE
-  ) {
-
+  if (xSemaphoreTake(flashLock, 0) != pdTRUE)
     return false;
-  }
 
   Data d = {};
 
@@ -1958,16 +1684,17 @@ static bool beginIdleWrite(
 
 static void endIdleWrite() {
 
-  // Core 1 akan reset buffer ADC
-  // setelah operasi flash selesai.
+  // Beritahu Core 1 bahwa operasi flash selesai.
+  // Core 1 akan reset buffer ADC DMA.
 
   ++flashEpoch;
 
   xSemaphoreGive(flashLock);
 }
 
+
 // ============================================================================
-// 15. SAFE PARAMETER PUBLICATION
+// 18. SAFE PARAMETER PUBLICATION
 // ============================================================================
 
 static bool publishParams(
@@ -1976,18 +1703,9 @@ static bool publishParams(
     bool requireIdle = false
 ) {
 
-  if (!paramsValid(np))
+  if (!paramsValid(np) ||
+      xSemaphoreTake(paramGuard, 0) != pdTRUE)
     return false;
-
-  if (
-      xSemaphoreTake(
-          paramGuard,
-          0
-      ) != pdTRUE
-  ) {
-
-    return false;
-  }
 
   Data latest = {};
 
@@ -2034,14 +1752,12 @@ static bool publishParams(
   return ok;
 }
 
+
 // ============================================================================
-// 16. SERIAL COMMAND HANDLER
+// 19. SERIAL COMMAND HANDLER
 // ============================================================================
 
-void handleLine(
-    MonitorCtx &m,
-    char *line
-) {
+void handleLine(MonitorCtx &m, char *line) {
 
   while (*line == ' ')
     ++line;
@@ -2052,8 +1768,7 @@ void handleLine(
       *p -= 32;
   }
 
-  char *tok =
-      strtok(line, " \t");
+  char *tok = strtok(line, " \t");
 
   if (!tok)
     return;
@@ -2062,10 +1777,8 @@ void handleLine(
   // STOP
   // --------------------------------------------------------------------------
 
-  if (
-      !strcmp(tok, "S") ||
-      !strcmp(tok, "STOP")
-  ) {
+  if (!strcmp(tok, "S") ||
+      !strcmp(tok, "STOP")) {
 
     if (controlHandle) {
 
@@ -2081,20 +1794,16 @@ void handleLine(
   // START / NEXT
   // --------------------------------------------------------------------------
 
-  if (
-      !strcmp(tok, "A") ||
-      !strcmp(tok, "START")
-  ) {
+  if (!strcmp(tok, "A") ||
+      !strcmp(tok, "START")) {
 
     sendCommand('A');
 
     return;
   }
 
-  if (
-      !strcmp(tok, "N") ||
-      !strcmp(tok, "NEXT")
-  ) {
+  if (!strcmp(tok, "N") ||
+      !strcmp(tok, "NEXT")) {
 
     sendCommand('N');
 
@@ -2107,16 +1816,13 @@ void handleLine(
 
   if (!strcmp(tok, "GO")) {
 
-    char *w =
-        strtok(nullptr, " \t");
+    char *w = strtok(nullptr, " \t");
 
     if (!w)
       return;
 
-    if (
-        !strcmp(w, "BAL") ||
-        !strcmp(w, "BALANCE")
-    )
+    if (!strcmp(w, "BAL") ||
+        !strcmp(w, "BALANCE"))
       sendCommand('B');
 
     else if (!strcmp(w, "SWING"))
@@ -2125,10 +1831,8 @@ void handleLine(
     else if (!strcmp(w, "TRACK"))
       sendCommand('T');
 
-    else if (
-        !strcmp(w, "TRACKM") ||
-        !strcmp(w, "MANUAL")
-    )
+    else if (!strcmp(w, "TRACKM") ||
+             !strcmp(w, "MANUAL"))
       sendCommand('K');
 
     else if (!strcmp(w, "CAL"))
@@ -2168,11 +1872,9 @@ void handleLine(
       return;
     }
 
-    if (
-        !m.d.adcDataOK ||
+    if (!m.d.adcDataOK ||
         !m.d.thetaOK ||
-        fabsf(m.d.theta) > 15.0f
-    ) {
+        fabsf(m.d.theta) > 15.0f) {
 
       Serial.println(
           "I,ZERO DITOLAK: SUDUT INVALID"
@@ -2193,34 +1895,23 @@ void handleLine(
     Params np = m.params;
 
     np.zoff = fclamp(
-
         np.zoff + m.d.theta,
-
         -15.0f,
-
         15.0f
     );
 
-    if (!paramsValid(np)) {
-
-      Serial.println("I,ZERO GAGAL");
-
-      return;
-    }
-
-    if (!publishParams(m, np, true)) {
+    if (!paramsValid(np) ||
+        !publishParams(m, np, true)) {
 
       Serial.println(
-          "I,PARAM BUSY / PID TUNING"
+          "I,ZERO GAGAL / PARAM BUSY"
       );
 
       return;
     }
 
     Serial.printf(
-
         "I,ZERO OK: ZOFF=%.2f deg (SAVE)\n",
-
         double(np.zoff)
     );
 
@@ -2228,7 +1919,7 @@ void handleLine(
   }
 
   // --------------------------------------------------------------------------
-  // SAVE AUTOMATIC TRIM
+  // AUTOMATIC TRIM
   // --------------------------------------------------------------------------
 
   if (!strcmp(tok, "TRIM")) {
@@ -2264,18 +1955,13 @@ void handleLine(
     Params np = m.params;
 
     np.zoff = fclamp(
-
         np.zoff + m.d.trim,
-
         -15.0f,
-
         15.0f
     );
 
-    if (
-        !paramsValid(np) ||
-        !publishParams(m, np, true)
-    ) {
+    if (!paramsValid(np) ||
+        !publishParams(m, np, true)) {
 
       Serial.println(
           "I,TRIM GAGAL / PARAM BUSY"
@@ -2285,9 +1971,7 @@ void handleLine(
     }
 
     Serial.printf(
-
         "I,TRIM OK: ZOFF=%.2f deg (SAVE)\n",
-
         double(np.zoff)
     );
 
@@ -2300,18 +1984,15 @@ void handleLine(
 
   if (!strcmp(tok, "SPAN")) {
 
-    char *w =
-        strtok(nullptr, " \t");
+    char *w = strtok(nullptr, " \t");
 
-    if (
-        w &&
+    if (w &&
 
         (
             !strcmp(w, "HAPUS") ||
             !strcmp(w, "RESET") ||
             !strcmp(w, "0")
-        )
-    ) {
+        )) {
 
       sendCommand('X');
 
@@ -2325,11 +2006,8 @@ void handleLine(
     if (m.d.savedSpan > 0) {
 
       Serial.printf(
-
           "I,SPAN=%ld count arah=%ld\n",
-
           long(m.d.savedSpan),
-
           long(m.d.savedSign)
       );
 
@@ -2344,7 +2022,7 @@ void handleLine(
   }
 
   // --------------------------------------------------------------------------
-  // GET PARAMETERS
+  // GET / HELP
   // --------------------------------------------------------------------------
 
   if (!strcmp(tok, "GET")) {
@@ -2354,10 +2032,8 @@ void handleLine(
     return;
   }
 
-  if (
-      !strcmp(tok, "HELP") ||
-      !strcmp(tok, "?")
-  ) {
+  if (!strcmp(tok, "HELP") ||
+      !strcmp(tok, "?")) {
 
     printHelp();
 
@@ -2370,12 +2046,7 @@ void handleLine(
 
   if (!strcmp(tok, "DEFAULT")) {
 
-    if (
-        !publishParams(
-            m,
-            defaultParams()
-        )
-    ) {
+    if (!publishParams(m, defaultParams())) {
 
       Serial.println(
           "I,PARAM BUSY / PID TUNING"
@@ -2394,7 +2065,7 @@ void handleLine(
   }
 
   // --------------------------------------------------------------------------
-  // SAVE PARAMETERS TO NVS
+  // SAVE PARAMETERS
   // --------------------------------------------------------------------------
 
   if (!strcmp(tok, "SAVE")) {
@@ -2425,8 +2096,7 @@ void handleLine(
       return;
     }
 
-    bool ok =
-        saveParams(m.params);
+    bool ok = saveParams(m.params);
 
     endIdleWrite();
 
@@ -2448,14 +2118,11 @@ void handleLine(
 
   if (!strcmp(tok, "SET")) {
 
-    char *name =
-        strtok(nullptr, " \t=");
+    char *name = strtok(nullptr, " \t=");
 
-    char *val =
-        strtok(nullptr, " \t=");
+    char *val = strtok(nullptr, " \t=");
 
-    int i =
-        name
+    int i = name
         ? findParam(name)
         : -1;
 
@@ -2470,12 +2137,9 @@ void handleLine(
 
     char *end = nullptr;
 
-    float v =
-        strtof(val, &end);
+    float v = strtof(val, &end);
 
-    if (
-
-        end == val ||
+    if (end == val ||
 
         *end != '\0' ||
 
@@ -2483,9 +2147,7 @@ void handleLine(
 
         v < PTAB[i].lo ||
 
-        v > PTAB[i].hi
-
-    ) {
+        v > PTAB[i].hi) {
 
       Serial.printf(
 
@@ -2502,10 +2164,7 @@ void handleLine(
     }
 
     bool zoff =
-        !strcasecmp(
-            PTAB[i].name,
-            "ZOFF"
-        );
+        !strcasecmp(PTAB[i].name, "ZOFF");
 
     if (zoff && m.d.motorOn) {
 
@@ -2548,8 +2207,9 @@ void handleLine(
   );
 }
 
+
 // ============================================================================
-// 17. STATUS TELEMETRY
+// 20. STATUS SERIAL - ORIGINAL FORMAT
 // ============================================================================
 
 void printStatus(const Data &d) {
@@ -2566,27 +2226,20 @@ void printStatus(const Data &d) {
       "%.0f,%.1f,%.1f,%.1f,%s,%s,%s\n",
 
       unsigned(d.page),
-
       unsigned(d.menu),
 
       int(d.calibrated),
-
       int(d.trackOK),
-
       int(d.ready),
 
       int(d.mapOK),
-
       int(d.swingMapOK),
-
       int(d.bottomVisible),
 
       double(d.span),
-
       double(TRACK_MM),
 
       double(d.edgeLo),
-
       double(d.edgeHi),
 
       d.status ? d.status : "-",
@@ -2614,15 +2267,14 @@ void printStatus(const Data &d) {
   }
 }
 
+
 // ============================================================================
-// 18. V9 PERFORMANCE MONITOR
+// 21. PERFORMANCE DIAGNOSTICS - V9.1
 // ============================================================================
 
-static void printPerformance(
-    const Data &d
-) {
+static void printPerformance(const Data &d) {
 
-  // Format PERF lama dipertahankan.
+  // Format PERF lama tetap tersedia.
 
   Serial.printf(
 
@@ -2648,7 +2300,7 @@ static void printPerformance(
       (unsigned long)ESP.getFreeHeap()
   );
 
-  // Hardware timer diagnostics.
+  // GPTimer.
 
   Serial.printf(
 
@@ -2674,7 +2326,7 @@ static void printPerformance(
       (unsigned long)d.timerTimeouts
   );
 
-  // ADC diagnostics.
+  // ADC DMA.
 
   Serial.printf(
 
@@ -2695,7 +2347,7 @@ static void printPerformance(
       (unsigned long)d.adcReadErrors
   );
 
-  // PWM diagnostics.
+  // PWM output.
 
   Serial.printf(
 
@@ -2714,16 +2366,14 @@ static void printPerformance(
   );
 }
 
+
 // ============================================================================
-// 19. MONITOR INITIALIZATION - CORE 0
-//
-// REVISI STARTUP LOADING SCREEN
+// 22. MONITOR INITIALIZATION - CORE 0
 // ============================================================================
 
 void monitorInit(MonitorCtx &m) {
 
-  paramGuard =
-      xSemaphoreCreateMutex();
+  paramGuard = xSemaphoreCreateMutex();
 
   if (!paramGuard) {
 
@@ -2731,44 +2381,37 @@ void monitorInit(MonitorCtx &m) {
         "I,PARAM MUTEX FAIL - MOTOR OFF"
     );
 
-    for (;;) {
+    // Core 1 tetap menunggu bootQueue.
 
-      vTaskDelay(
-          pdMS_TO_TICKS(1000)
-      );
-    }
+    for (;;)
+      vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
   // --------------------------------------------------------------------------
-  // STEP 1: LOAD NVS
+  // LOAD NVS
   // --------------------------------------------------------------------------
 
   BootInfo boot = {};
 
   bool migrated = false;
 
-  boot.calOK =
-      loadAngleCal(
-          boot.cal,
-          migrated
-      );
+  boot.calOK = loadAngleCal(
+      boot.cal,
+      migrated
+  );
 
-  boot.params =
-      defaultParams();
+  boot.params = defaultParams();
 
-  boot.paramsNVS =
-      loadParams(
-          boot.params
-      );
+  boot.paramsNVS = loadParams(
+      boot.params
+  );
 
-  bool spanOK =
-      loadSpan(
-          boot.span,
-          boot.spanSign
-      );
+  bool spanOK = loadSpan(
+      boot.span,
+      boot.spanSign
+  );
 
   m.nvsSpan = boot.span;
-
   m.nvsSign = boot.spanSign;
 
   m.params = boot.params;
@@ -2776,11 +2419,10 @@ void monitorInit(MonitorCtx &m) {
   m.d = {};
 
   m.d.status = "INIT";
-
   m.d.reason = "INIT";
 
   // --------------------------------------------------------------------------
-  // STEP 2: OLED INITIALIZATION
+  // OLED INITIALIZATION
   // --------------------------------------------------------------------------
 
   Wire.begin(
@@ -2788,35 +2430,21 @@ void monitorInit(MonitorCtx &m) {
       SCL_PIN
   );
 
-  oled.setI2CAddress(
-      0x3C << 1
-  );
+  oled.setI2CAddress(0x3C << 1);
 
-  oled.setBusClock(
-      400000
-  );
+  oled.setBusClock(400000);
 
   oled.begin();
 
   oled.setPowerSave(0);
 
-  oled.clearBuffer();
-
-  oled.sendBuffer();
-
   // --------------------------------------------------------------------------
-  // STEP 3: STARTUP LOADING SCREEN
+  // LOADING SCREEN KELOMPOK C1
   // --------------------------------------------------------------------------
   //
-  // Menampilkan:
-  // - Logo ITS
-  // - Logo DTEO
-  // - Tulisan Kelompok C1
-  // - Animasi progress bar
-  //
-  // Core 1 masih menunggu bootQueue.
-  // Motor OFF, ADC DMA dan GPTimer
-  // belum dijalankan.
+  // Logo ITS + DTEO.
+  // Core 1 belum menjalankan GPTimer dan ADC DMA.
+  // Motor tetap OFF.
   // --------------------------------------------------------------------------
 
   Serial.println(
@@ -2830,11 +2458,7 @@ void monitorInit(MonitorCtx &m) {
   );
 
   // --------------------------------------------------------------------------
-  // STEP 4: SEND BOOT DATA TO CORE 1
-  // --------------------------------------------------------------------------
-  //
-  // Controller baru mulai setelah
-  // loading screen selesai.
+  // RELEASE CORE 1
   // --------------------------------------------------------------------------
 
   xQueueSend(
@@ -2844,7 +2468,7 @@ void monitorInit(MonitorCtx &m) {
   );
 
   // --------------------------------------------------------------------------
-  // STEP 5: NVS DIAGNOSTICS
+  // NVS DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   Serial.println(
@@ -2853,7 +2477,9 @@ void monitorInit(MonitorCtx &m) {
 
       ? (
           migrated
-          ? "I,KALIBRASI V1 DIMIGRASI"
+
+          ? "I,KALIBRASI V1 DIMUAT"
+
           : "I,KALIBRASI DIMUAT"
         )
 
@@ -2889,17 +2515,28 @@ void monitorInit(MonitorCtx &m) {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // STEP 6: SERIAL INTERFACE
-  // --------------------------------------------------------------------------
+  Serial.printf(
+
+      "I,V9.1 ORIGINAL V8 LOGIC CONTROL=%luHz "
+      "PERIOD=%luus ADC=%luHz PWM=%d-bit\n",
+
+      (unsigned long)CONTROL_HZ,
+
+      (unsigned long)SAMPLE_US,
+
+      (unsigned long)ADC_SAMPLE_HZ,
+
+      PWM_BITS
+  );
 
   printHelp();
 
   printParams(m.params);
 }
 
+
 // ============================================================================
-// 20. MONITOR CYCLE - CORE 0
+// 23. MONITOR TASK CYCLE - CORE 0
 // ============================================================================
 
 void monitorStep(MonitorCtx &m) {
@@ -3009,15 +2646,11 @@ void monitorStep(MonitorCtx &m) {
   // READ LATEST CONTROLLER DATA
   // --------------------------------------------------------------------------
 
-  if (
-
-      xQueuePeek(
+  if (xQueuePeek(
           telemetry,
           &m.d,
           0
-      ) == pdTRUE
-
-  ) {
+      ) == pdTRUE) {
 
     m.gotData = true;
   }
@@ -3028,22 +2661,15 @@ void monitorStep(MonitorCtx &m) {
   // SERIAL COMMAND ACQUISITION
   // --------------------------------------------------------------------------
 
-  for (
-      int i = 0;
-      i < 128 &&
-      Serial.available();
-      ++i
-  ) {
+  for (int i = 0;
+       i < 128 && Serial.available();
+       ++i) {
 
-    char ch =
-        char(Serial.read());
+    char ch = char(Serial.read());
 
     m.lastCharMs = ms;
 
-    if (
-        ch == '\n' ||
-        ch == '\r'
-    ) {
+    if (ch == '\n' || ch == '\r') {
 
       if (m.lineLen > 0) {
 
@@ -3055,27 +2681,18 @@ void monitorStep(MonitorCtx &m) {
       }
 
     } else if (
-
-        m.lineLen <
-        int(sizeof(m.line)) - 1
-
+        m.lineLen < int(sizeof(m.line)) - 1
     ) {
 
       m.line[m.lineLen++] = ch;
     }
   }
 
-  // Serial Monitor tanpa newline.
+  // Serial Monitor tanpa newline:
+  // satu huruf diproses setelah 40 ms.
 
-  if (
-
-      m.lineLen == 1 &&
-
-      uint32_t(
-          ms - m.lastCharMs
-      ) > 40
-
-  ) {
+  if (m.lineLen == 1 &&
+      uint32_t(ms - m.lastCharMs) > 40) {
 
     m.line[1] = 0;
 
@@ -3085,7 +2702,7 @@ void monitorStep(MonitorCtx &m) {
   }
 
   // --------------------------------------------------------------------------
-  // SERIAL DATA TELEMETRY
+  // SERIAL TELEMETRY - ORIGINAL CSV FORMAT
   // --------------------------------------------------------------------------
 
   TelemRow r;
@@ -3123,35 +2740,24 @@ void monitorStep(MonitorCtx &m) {
         (unsigned long)r.us,
 
         unsigned(r.page),
-
         unsigned(r.menu),
-
         unsigned(r.phase),
-
         unsigned(r.flags),
 
         r.adc,
-
         r.count,
 
         double(r.theta),
-
         double(r.omega),
-
         double(r.raw),
-
         double(r.pos),
-
         double(r.vel),
 
         r.pwm,
 
         double(r.u),
-
         double(r.target),
-
         double(r.energy),
-
         double(r.dtMs),
 
         r.exc
@@ -3176,18 +2782,14 @@ void monitorStep(MonitorCtx &m) {
   }
 
   // --------------------------------------------------------------------------
-  // LATEST DATA
+  // UPDATE DATA
   // --------------------------------------------------------------------------
 
-  if (
-
-      xQueuePeek(
+  if (xQueuePeek(
           telemetry,
           &m.d,
           0
-      ) == pdTRUE
-
-  ) {
+      ) == pdTRUE) {
 
     m.gotData = true;
   }
@@ -3198,9 +2800,7 @@ void monitorStep(MonitorCtx &m) {
 
     m.lastMenu = -1;
 
-  } else if (
-      m.lastMenu != d.menu
-  ) {
+  } else if (m.lastMenu != d.menu) {
 
     m.lastMenu = d.menu;
 
@@ -3208,31 +2808,18 @@ void monitorStep(MonitorCtx &m) {
   }
 
   // --------------------------------------------------------------------------
-  // STATUS AND PERFORMANCE
+  // STATUS
   // --------------------------------------------------------------------------
 
-  if (
-
-      uint32_t(
-          ms - m.lastStatus
-      ) >= STATUS_MS
-
-  ) {
+  if (uint32_t(ms - m.lastStatus) >= STATUS_MS) {
 
     m.lastStatus = ms;
 
     printStatus(d);
   }
 
-  if (
-
-      m.gotData &&
-
-      uint32_t(
-          ms - m.lastPerf
-      ) >= PERF_MS
-
-  ) {
+  if (m.gotData &&
+      uint32_t(ms - m.lastPerf) >= PERF_MS) {
 
     m.lastPerf = ms;
 
@@ -3243,13 +2830,9 @@ void monitorStep(MonitorCtx &m) {
   // FAULT MONITOR
   // --------------------------------------------------------------------------
 
-  if (
-      d.faultSeq !=
-      m.lastFaultSeq
-  ) {
+  if (d.faultSeq != m.lastFaultSeq) {
 
-    m.lastFaultSeq =
-        d.faultSeq;
+    m.lastFaultSeq = d.faultSeq;
 
     Serial.printf(
 
@@ -3260,22 +2843,15 @@ void monitorStep(MonitorCtx &m) {
 
         (unsigned long)d.faultAtMs,
 
-        d.faultWhy
-        ? d.faultWhy
-        : "-",
+        d.faultWhy ? d.faultWhy : "-",
 
         unsigned(d.fMenu),
-
         unsigned(d.fPhase),
 
         double(d.fPos),
-
         double(d.fVel),
-
         double(d.fTheta),
-
         double(d.fOmega),
-
         double(d.fEnergy),
 
         d.fPwm,
@@ -3283,17 +2859,8 @@ void monitorStep(MonitorCtx &m) {
         double(d.swMaxE)
     );
 
-    if (
-
-        d.faultWhy &&
-
-        !strncmp(
-            d.faultWhy,
-            "TRACK",
-            5
-        )
-
-    ) {
+    if (d.faultWhy &&
+        !strncmp(d.faultWhy, "TRACK", 5)) {
 
       Serial.println(
           "I,TIP: PERIKSA TRACK DAN SPAN"
@@ -3305,15 +2872,9 @@ void monitorStep(MonitorCtx &m) {
   // SWING RETRY MONITOR
   // --------------------------------------------------------------------------
 
-  if (
+  if (d.swAttempts != m.lastAttempts) {
 
-      d.swAttempts !=
-      m.lastAttempts
-
-  ) {
-
-    m.lastAttempts =
-        d.swAttempts;
+    m.lastAttempts = d.swAttempts;
 
     if (d.swAttempts) {
 
@@ -3324,9 +2885,7 @@ void monitorStep(MonitorCtx &m) {
 
           unsigned(d.swAttempts),
 
-          d.swRetryWhy
-          ? d.swRetryWhy
-          : "-",
+          d.swRetryWhy ? d.swRetryWhy : "-",
 
           double(d.rPos),
 
@@ -3339,13 +2898,9 @@ void monitorStep(MonitorCtx &m) {
   // TRACK END MONITOR
   // --------------------------------------------------------------------------
 
-  if (
-      d.tEndSeq !=
-      m.lastTEndSeq
-  ) {
+  if (d.tEndSeq != m.lastTEndSeq) {
 
-    m.lastTEndSeq =
-        d.tEndSeq;
+    m.lastTEndSeq = d.tEndSeq;
 
     Serial.printf(
 
@@ -3356,12 +2911,9 @@ void monitorStep(MonitorCtx &m) {
         ? "KIRI"
         : "KANAN",
 
-        d.tEndWhy
-        ? d.tEndWhy
-        : "-",
+        d.tEndWhy ? d.tEndWhy : "-",
 
         d.tEndCount,
-
         d.tEndMoved,
 
         double(d.tEndCruise)
@@ -3372,17 +2924,13 @@ void monitorStep(MonitorCtx &m) {
   // AUTOMATIC TRIM MONITOR
   // --------------------------------------------------------------------------
 
-  if (
-
-      m.lastPage == BALANCING &&
+  if (m.lastPage == BALANCING &&
 
       d.page != BALANCING &&
 
       d.page != SWINGING &&
 
-      fabsf(d.trim) >= 0.3f
-
-  ) {
+      fabsf(d.trim) >= 0.3f) {
 
     Serial.printf(
 
@@ -3396,16 +2944,14 @@ void monitorStep(MonitorCtx &m) {
   m.lastPage = d.page;
 
   // --------------------------------------------------------------------------
-  // SAVE TRACK SPAN TO NVS
+  // SAVE TRACK SPAN
   // --------------------------------------------------------------------------
 
   if (
 
       m.gotData &&
 
-      uint32_t(
-          ms - m.lastSpanTryMs
-      ) >= 1000 &&
+      uint32_t(ms - m.lastSpanTryMs) >= 1000 &&
 
       (
           d.savedSpan != m.nvsSpan ||
@@ -3451,11 +2997,9 @@ void monitorStep(MonitorCtx &m) {
 
       if (ok) {
 
-        m.nvsSpan =
-            latest.savedSpan;
+        m.nvsSpan = latest.savedSpan;
 
-        m.nvsSign =
-            latest.savedSign;
+        m.nvsSign = latest.savedSign;
       }
 
       if (haveData) {
@@ -3492,18 +3036,11 @@ void monitorStep(MonitorCtx &m) {
   // CALIBRATION DIAGNOSTICS
   // --------------------------------------------------------------------------
 
-  if (
+  if (d.calFailSeq != m.lastCalFailSeq) {
 
-      d.calFailSeq !=
-      m.lastCalFailSeq
+    m.lastCalFailSeq = d.calFailSeq;
 
-  ) {
-
-    m.lastCalFailSeq =
-        d.calFailSeq;
-
-    const AngleCal &a =
-        d.draft;
+    const AngleCal &a = d.draft;
 
     Serial.printf(
 
@@ -3513,41 +3050,30 @@ void monitorStep(MonitorCtx &m) {
 
         unsigned(d.step),
 
-        d.calWhy
-        ? d.calWhy
-        : "-",
+        d.calWhy ? d.calWhy : "-",
 
         d.adc,
 
         long(a.adc[0]),
-
         long(a.adc[1]),
-
         long(a.adc[2]),
-
         long(a.adc[3]),
-
         long(a.adc[4])
     );
   }
 
-  if (
+  if (m.lastStep != d.step ||
 
-      m.lastStep != d.step ||
-
-      m.lastGeneration !=
-      d.active.generation
-
-  ) {
+      m.lastGeneration != d.active.generation) {
 
     m.lastStep = d.step;
 
-    m.lastGeneration =
-        d.active.generation;
+    m.lastGeneration = d.active.generation;
 
     const AngleCal &a =
 
         d.page == CAL_ANGLE ||
+
         d.page == SAVING
 
         ? d.draft
@@ -3562,19 +3088,12 @@ void monitorStep(MonitorCtx &m) {
         unsigned(d.step),
 
         long(a.adc[0]),
-
         long(a.adc[1]),
-
         long(a.adc[2]),
-
         long(a.adc[3]),
-
         long(a.adc[4]),
-
         long(a.adc[5]),
-
         long(a.adc[6]),
-
         long(a.adc[7]),
 
         (unsigned long)a.generation
@@ -3585,15 +3104,9 @@ void monitorStep(MonitorCtx &m) {
   // TRACK REFERENCE MONITOR
   // --------------------------------------------------------------------------
 
-  if (
+  if (m.lastTrackOK != d.trackOK) {
 
-      m.lastTrackOK !=
-      d.trackOK
-
-  ) {
-
-    m.lastTrackOK =
-        d.trackOK;
+    m.lastTrackOK = d.trackOK;
 
     if (d.trackOK) {
 
@@ -3621,13 +3134,8 @@ void monitorStep(MonitorCtx &m) {
 
       if (d.spanUsed) {
 
-        if (
-
-            d.menu == MODE_BAL ||
-
-            d.menu == MODE_SWING
-
-        ) {
+        if (d.menu == MODE_BAL ||
+            d.menu == MODE_SWING) {
 
           Serial.println(
               "I,REFERENSI KANAN + SPAN NVS"
@@ -3655,38 +3163,28 @@ void monitorStep(MonitorCtx &m) {
 
       : OLED_LIVE_MS;
 
-  if (
-
-      uint32_t(
-          ms - m.lastOLED
-      ) >= oledPeriod
-
-  ) {
+  if (uint32_t(ms - m.lastOLED) >= oledPeriod) {
 
     m.lastOLED = ms;
 
     drawDisplay(
-
         d,
-
         m.params,
-
         ms,
-
         ms - m.menuSince
     );
   }
 
   // Delay hanya pada Core 0.
-  // Tidak menentukan periode PID.
+  // Tidak memengaruhi periode kontrol GPTimer
+  // secara langsung.
 
-  vTaskDelay(
-      pdMS_TO_TICKS(10)
-  );
+  vTaskDelay(pdMS_TO_TICKS(10));
 }
 
+
 // ============================================================================
-// 21. MONITOR TASK ENTRY - CORE 0
+// 24. MONITOR TASK ENTRY - CORE 0
 // ============================================================================
 
 void monitorTask(void *) {
@@ -3695,8 +3193,6 @@ void monitorTask(void *) {
 
   monitorInit(m);
 
-  for (;;) {
-
+  for (;;)
     monitorStep(m);
-  }
 }

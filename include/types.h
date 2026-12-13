@@ -3,61 +3,113 @@
 
 #include "config.h"
 
+#include <Arduino.h>
+#include <stdint.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 // ============================================================================
-// IP570 V9 HARDWARE OPTIMIZED
-// DATA STRUCTURES
+// IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
+//
+// Original V8 Data Structures
+// V9 Hardware Diagnostics
+// PID Tuning + NVS Compatibility
 // ============================================================================
 
+
 // ============================================================================
-// 01. CONTROLLER PARAMETERS
+// 01. CONTROLLER PARAMETERS - ORIGINAL V8
 // ============================================================================
+
+// Urutan parameter tidak boleh diubah.
+// Digunakan untuk penyimpanan NVS
+// dan kompatibilitas parameter lama.
 
 struct Params {
 
-  // Inner loop PID sudut
-  float kp, ki, kd;
+  // Inner loop PID.
 
-  // Outer loop posisi
-  float posKp, posKd;
-  float posMaxTilt, posTiltRate;
+  float kp;
+  float ki;
+  float kd;
 
-  // Friction compensation
-  float fricPwm, fricWidth, fricHz;
+  // Outer loop position controller.
 
-  // Sensor filter
-  float angleHz, omegaHz, velHz;
+  float posKp;
+  float posKd;
+  float posMaxTilt;
+  float posTiltRate;
 
-  // Track measurement
+  // Continuous friction compensation.
+
+  float fricPwm;
+  float fricWidth;
+  float fricHz;
+
+  // Sensor filters.
+
+  float angleHz;
+  float omegaHz;
+  float velHz;
+
+  // Track measurement.
+
   float seekPwm;
 
-  // Swing Up
-  float swKe, swEref;
-  float swKx, swKv;
+  // Energy-based Swing Up.
+
+  float swKe;
+  float swEref;
+  float swKx;
+  float swKv;
   float swPwmMax;
   float swPumpMin;
   float swKickPwm;
 
+  // Swing capture.
+
   float swCapDeg;
   float swCapDps;
   float swCapKd;
-
   float swSoftPct;
   float swLimitPct;
   float swL;
 
-  // PRBS excitation
+  // PRBS excitation.
+
   float excPwm;
 
-  // Angle zero offset
+  // Angle zero offset.
+
   float zoff;
 
-  // Position integral
-  // Wajib tetap di akhir untuk kompatibilitas NVS
+  // Automatic position trim.
+  //
+  // HARUS tetap berada di akhir
+  // untuk kompatibilitas migrasi NVS.
+
   float posKi;
 };
+
+// Validasi ukuran float ESP32.
+
+static_assert(
+    sizeof(float) == 4,
+    "Float size invalid"
+);
+
+// FIX: Params memiliki 30 float,
+// bukan 29.
+
+static_assert(
+    sizeof(Params) == 30 * sizeof(float),
+    "Params layout invalid"
+);
+
+
+// ============================================================================
+// 02. PARAMETER INFORMATION
+// ============================================================================
 
 struct ParamInfo {
 
@@ -69,9 +121,17 @@ struct ParamInfo {
   float hi;
 };
 
+
+// ============================================================================
+// 03. PARAMETER NVS STORAGE
+// ============================================================================
+
+// Format penyimpanan V4.
+
 struct ParamBlob {
 
   uint32_t magic;
+
   uint32_t version;
 
   Params p;
@@ -79,70 +139,110 @@ struct ParamBlob {
   uint32_t crc;
 };
 
-static_assert(
-    sizeof(Params) == 30 * sizeof(float),
-    "Params layout invalid"
-);
-// Kompatibilitas parameter NVS versi 3
+// Format penyimpanan V3.
+//
+// Belum memiliki posKi.
+// Digunakan untuk migrasi
+// parameter dari firmware lama.
 
 struct ParamBlobV3 {
 
   uint32_t magic;
+
   uint32_t version;
 
   float p[
-    sizeof(Params) / sizeof(float) - 1
+      sizeof(Params) /
+      sizeof(float) - 1
   ];
 
   uint32_t crc;
 };
 
+static_assert(
+    sizeof(ParamBlob) == 132,
+    "ParamBlob layout invalid"
+);
+
+static_assert(
+    sizeof(ParamBlobV3) == 128,
+    "ParamBlobV3 layout invalid"
+);
+
+
 // ============================================================================
-// 02. TRACK STORAGE
+// 04. TRACK SPAN STORAGE
 // ============================================================================
+
+// Menyimpan panjang lintasan
+// dalam satuan encoder count
+// serta arah encoder.
+//
+// Format asli V8 dipertahankan.
 
 struct SpanRec {
 
   uint32_t magic;
+
   uint32_t version;
 
   int32_t span;
+
   int32_t sign;
 
   uint32_t crc;
 };
 
+
 // ============================================================================
-// 03. ANGLE CALIBRATION
+// 05. ANGLE CALIBRATION STORAGE
 // ============================================================================
+
+// Kalibrasi sudut versi 2.
+//
+// Urutan titik:
+// 0, +30, -30, +60,
+// -60, -90, +90, 180 derajat.
 
 struct AngleCal {
 
   uint32_t magic;
+
   uint32_t version;
+
   uint32_t generation;
 
-  // 0, +30, -30, +60, -60, -90, +90, 180
   int32_t adc[8];
 
   uint32_t crc;
 };
 
-// Format kalibrasi lama untuk migrasi NVS.
+// Format kalibrasi versi lama.
+//
+// Digunakan untuk migrasi agar
+// data kalibrasi lama tidak hilang.
 
 struct CalibrationV1 {
 
   uint32_t magic;
+
   uint32_t version;
+
   uint32_t generation;
 
   int32_t adc[8];
 
   int32_t left;
+
   int32_t right;
 
   uint32_t crc;
 };
+
+
+// ============================================================================
+// 06. STORAGE RESULT
+// ============================================================================
 
 struct StorageResult {
 
@@ -150,6 +250,16 @@ struct StorageResult {
 
   bool ok;
 };
+
+
+// ============================================================================
+// 07. BOOT INFORMATION
+// ============================================================================
+
+// Core 0 membaca NVS.
+//
+// Setelah loading screen selesai,
+// BootInfo dikirim ke Core 1.
 
 struct BootInfo {
 
@@ -162,15 +272,22 @@ struct BootInfo {
   bool paramsNVS;
 
   int32_t span;
+
   int32_t spanSign;
 };
 
+
 // ============================================================================
-// 04. PID TUNING
+// 08. PID TUNING CONFIGURATION
 // ============================================================================
 
+// Pengaturan tombol PID Tuning
+// mengikuti implementasi V9.
+
 constexpr float PID_KP_STEP = 5.0f;
+
 constexpr float PID_KI_STEP = 0.1f;
+
 constexpr float PID_KD_STEP = 0.1f;
 
 constexpr uint32_t PID_HOLD_MS = 1000;
@@ -178,7 +295,9 @@ constexpr uint32_t PID_HOLD_MS = 1000;
 enum PidField : uint8_t {
 
   PID_KP = 0,
+
   PID_KI = 1,
+
   PID_KD = 2,
 
   PID_FIELD_COUNT = 3
@@ -186,9 +305,12 @@ enum PidField : uint8_t {
 
 enum PidGesture : uint8_t {
 
-  PID_GESTURE_IDLE,
+  PID_GESTURE_IDLE = 0,
+
   PID_GESTURE_START,
+
   PID_GESTURE_STOP,
+
   PID_GESTURE_RELEASE
 };
 
@@ -199,60 +321,93 @@ struct PidTuneResult {
   bool ok;
 };
 
+
 // ============================================================================
-// 05. ANGLE MAPPING
+// 09. ANGLE MAP - ORIGINAL V8
 // ============================================================================
+
+// Pemetaan ADC menuju sudut pendulum.
+//
+// Titik kalibrasi diurutkan
+// berdasarkan sudut unwrapped.
+//
+// Sektor buta berada di luar
+// batas edgeLo dan edgeHi.
 
 struct AngleMap {
 
   bool ok;
+
   bool swingOK;
+
   bool bottomVisible;
 
   int sigma;
+
   int n;
 
   float ang[9];
+
   float key[9];
 
   float edgeLo;
+
   float edgeHi;
 
   const char *why;
 };
 
+
 // ============================================================================
-// 06. ANGLE ESTIMATOR
+// 10. ANGLE ESTIMATOR - ORIGINAL V8
 // ============================================================================
+
+// Logika estimator asli V8
+// tetap dipertahankan.
+//
+// Implementasi update berada
+// pada calibration.cpp.
 
 struct AngleEstimator {
 
   bool tracking = false;
+
   bool rawOK = false;
+
   bool lostValid = false;
 
   float raw = 0;
+
   float theta = 0;
+
   float omega = 0;
 
   int miss = 0;
+
   int acq = 0;
 
   float acqPrev = 0;
+
   float acqFirst = 0;
 
   uint32_t acqStartMs = 0;
+
   uint32_t lostMs = 0;
 
   float lostTheta = 0;
+
   float lostOmega = 0;
+
+  // Reset asli V8.
 
   void reset(uint32_t ms) {
 
     tracking = false;
+
     lostValid = false;
 
     miss = 0;
+
     acq = 0;
 
     omega = 0;
@@ -261,87 +416,119 @@ struct AngleEstimator {
   }
 
   void update(
-    const AngleMap &m,
-    int adc,
-    float dt,
-    bool timingOK,
-    uint32_t ms,
-    float aHz,
-    float wHz,
-    float zoff
+
+      const AngleMap &m,
+
+      int adc,
+
+      float dt,
+
+      bool timingOK,
+
+      uint32_t ms,
+
+      float aHz,
+
+      float wHz,
+
+      float zoff
   );
 };
 
+
 // ============================================================================
-// 07. PUSH BUTTON
+// 11. BUTTON DEBOUNCE - ORIGINAL V8
 // ============================================================================
 
 struct Button {
 
   bool raw = false;
+
   bool down = false;
 
   bool pressed = false;
+
   bool released = false;
 
   uint32_t changed = 0;
 
   void update(
-    bool value,
-    uint32_t now
+      bool value,
+      uint32_t now
   ) {
 
     pressed = false;
+
     released = false;
 
     if (value != raw) {
 
       raw = value;
+
       changed = now;
     }
 
-    if (down != raw &&
-        uint32_t(now - changed) >= DEBOUNCE_MS) {
+    if (
+
+        down != raw &&
+
+        uint32_t(
+            now - changed
+        ) >= DEBOUNCE_MS
+
+    ) {
 
       down = raw;
 
       pressed = down;
+
       released = !down;
     }
   }
 };
 
+
 // ============================================================================
-// 08. SYSTEM PAGES
+// 12. DISPLAY AND CONTROLLER PAGES
 // ============================================================================
 
-// Urutan enum lama dipertahankan
-// agar kode halaman pada serial tetap kompatibel.
+// Nomor state V8 dipertahankan.
+//
+// PID_TUNE dan PID_SAVING
+// ditambahkan di bagian akhir.
 
 enum Page : uint8_t {
 
   MENU = 0,
 
   CAL_ANGLE,
+
   SAVING,
+
   CONFIRM,
 
   TRACK,
+
   HOMING,
+
   SETTLING,
 
   LIVE,
+
   BALANCING,
+
   SWINGING,
 
   TRACKM,
 
   PID_TUNE,
+
   PID_SAVING
 };
 
+
 // ============================================================================
-// 09. MENU ITEMS
+// 13. MAIN MENU MODES
 // ============================================================================
 
 enum ModeItem : uint8_t {
@@ -349,9 +536,11 @@ enum ModeItem : uint8_t {
   MODE_CAL = 0,
 
   MODE_BAL = 1,
+
   MODE_SWING = 2,
 
   MODE_TRACK = 3,
+
   MODE_TRACKM = 4,
 
   MODE_PID = 5,
@@ -359,54 +548,69 @@ enum ModeItem : uint8_t {
   MODE_COUNT = 6
 };
 
+
 // ============================================================================
-// 10. TRACK AND SWING STATE
+// 14. TRACK MEASUREMENT STATES
 // ============================================================================
 
 enum TrackStep : uint8_t {
 
-  T_IDLE,
+  T_IDLE = 0,
+
   T_LEFT,
+
   T_PAUSE,
+
   T_RIGHT
 };
 
+
+// ============================================================================
+// 15. SWING UP STATES - ORIGINAL V8
+// ============================================================================
+
 enum SwingPhase : uint8_t {
 
-  SW_NONE,
+  SW_NONE = 0,
+
   SW_KICK,
+
   SW_PUMP,
+
   SW_REC
 };
 
+
 // ============================================================================
-// 11. ADC DMA RESULT - NEW V9
+// 16. ADC DMA READING - V9 HARDWARE
 // ============================================================================
+
+// Validitas DMA dipisahkan dari
+// validitas pemetaan sudut.
+//
+// Data DMA dapat valid meskipun
+// pendulum berada pada sektor
+// buta potensiometer.
+//
+// Hal ini penting agar algoritma
+// Swing Up V8 tetap dapat bekerja.
 
 struct AdcReading {
 
-  // Hasil trimmed mean 12-bit.
   int value = 0;
 
-  // Data berhasil diperoleh dan cukup baru.
   bool valid = false;
 
-  // Sampel baru tersedia sejak pembacaan sebelumnya.
   bool fresh = false;
 
-  // Terjadi overflow DMA.
   bool overflow = false;
 
-  // Waktu akuisisi data terakhir.
   uint32_t timestampUs = 0;
 
-  // Umur data saat digunakan controller.
   uint32_t ageUs = UINT32_MAX;
 
-  // Jumlah sampel yang tersedia untuk filter.
   uint32_t sampleCount = 0;
 
-  // Statistik akuisisi kumulatif.
   uint32_t totalSamples = 0;
 
   uint32_t overflowCount = 0;
@@ -414,31 +618,35 @@ struct AdcReading {
   uint32_t readErrors = 0;
 };
 
+
 // ============================================================================
-// 12. CONTROL SAMPLE
+// 17. REAL-TIME CONTROLLER SAMPLE
 // ============================================================================
 
 struct Sample {
 
-  // Sensor
+  // --------------------------------------------------------------------------
+  // ORIGINAL V8
+  // --------------------------------------------------------------------------
+
   int adc;
+
   int count;
 
-  // Timing
   float dt;
 
   uint32_t ms;
 
-  // Validitas sensor dan timing
   bool encOK;
+
   bool timingOK;
 
-  // Limit switch
   bool limitL;
+
   bool limitR;
 
   // --------------------------------------------------------------------------
-  // V9 ADC DMA
+  // V9 HARDWARE DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   bool adcDataOK = false;
@@ -449,64 +657,80 @@ struct Sample {
 
   uint32_t adcAgeUs = UINT32_MAX;
 
-  // --------------------------------------------------------------------------
-  // V9 HARDWARE TIMER
-  // --------------------------------------------------------------------------
-
   uint32_t us = 0;
 
   bool timerOK = false;
 
-  // Timing stabil selama interval yang ditentukan.
   bool timingStable = false;
 
-  // Jumlah trigger kontrol yang terlewat.
   uint32_t missedTicks = 0;
 };
 
+
 // ============================================================================
-// 13. MAIN CONTROLLER DATA
+// 18. CONTROLLER DATA
 // ============================================================================
+
+// Data dikirim dari Core 1 ke Core 0.
+//
+// Digunakan oleh:
+// - OLED
+// - Serial Monitor
+// - Data logger
+// - NVS manager
+//
+// Field asli V8 tetap dipertahankan.
 
 struct Data {
 
   // --------------------------------------------------------------------------
-  // SYSTEM STATE
+  // 18A. SYSTEM STATE
   // --------------------------------------------------------------------------
 
   Page page;
 
   uint8_t menu;
+
   uint8_t step;
+
   uint8_t trackStep;
+
   uint8_t swPhase;
 
   // --------------------------------------------------------------------------
-  // SENSOR AND MOTOR
+  // 18B. SENSOR AND MOTOR DATA
   // --------------------------------------------------------------------------
 
   int adc;
+
   int count;
+
   int pwm;
+
   int exc;
 
   float rawPWM;
+
   float angleTarget;
 
   // --------------------------------------------------------------------------
-  // PENDULUM
+  // 18C. PENDULUM DATA
   // --------------------------------------------------------------------------
 
   float theta;
+
   float omega;
+
   float rawTheta;
+
   float energy;
 
   // --------------------------------------------------------------------------
-  // CART POSITION
+  // 18D. CART DATA
   // --------------------------------------------------------------------------
 
   float pos;
+
   float vel;
 
   float dtMs;
@@ -514,88 +738,111 @@ struct Data {
   float homeProgress;
 
   // --------------------------------------------------------------------------
-  // SENSOR VALIDITY
+  // 18E. SENSOR VALIDITY
   // --------------------------------------------------------------------------
 
   bool thetaOK;
+
   bool rawOK;
 
   bool calibrated;
+
   bool mapOK;
+
   bool swingMapOK;
+
   bool bottomVisible;
 
+  // --------------------------------------------------------------------------
+  // 18F. SYSTEM VALIDITY
+  // --------------------------------------------------------------------------
+
   bool trackOK;
+
   bool referenced;
 
   bool encOK;
+
   bool adcOK;
 
   bool ready;
+
   bool motorOn;
 
   // --------------------------------------------------------------------------
-  // TRACK MAPPING
+  // 18G. TRACK INFORMATION
   // --------------------------------------------------------------------------
 
   float edgeLo;
+
   float edgeHi;
 
   float span;
 
   int trackLeft;
+
   int trackRight;
+
   int trackSign;
 
   // --------------------------------------------------------------------------
-  // SYSTEM STATUS
+  // 18H. SYSTEM MESSAGES
   // --------------------------------------------------------------------------
 
   const char *status;
+
   const char *reason;
+
   const char *mapWhy;
 
   // --------------------------------------------------------------------------
-  // CALIBRATION
+  // 18I. CALIBRATION
   // --------------------------------------------------------------------------
 
   AngleCal active;
+
   AngleCal draft;
+
+  // --------------------------------------------------------------------------
+  // 18J. FAULT DIAGNOSTICS
+  // --------------------------------------------------------------------------
+
+  uint32_t faultSeq;
+
+  uint32_t faultAtMs;
 
   const char *calWhy;
 
   uint32_t calFailSeq;
 
-  // --------------------------------------------------------------------------
-  // FAULT DIAGNOSTICS
-  // --------------------------------------------------------------------------
-
-  uint32_t faultSeq;
-  uint32_t faultAtMs;
-
   const char *faultWhy;
 
   uint8_t fMenu;
+
   uint8_t fPhase;
 
   int fPwm;
 
   float fPos;
+
   float fVel;
+
   float fTheta;
+
   float fOmega;
+
   float fEnergy;
 
   float swMaxE;
 
   // --------------------------------------------------------------------------
-  // AUTOMATIC TRIM
+  // 18K. ORIGINAL V8 AUTOMATIC TRIM
   // --------------------------------------------------------------------------
 
   float trim;
 
   // --------------------------------------------------------------------------
-  // SWING RECOVERY
+  // 18L. SWING RECOVERY
   // --------------------------------------------------------------------------
 
   uint16_t swAttempts;
@@ -603,19 +850,21 @@ struct Data {
   const char *swRetryWhy;
 
   float rPos;
+
   float rTheta;
 
   // --------------------------------------------------------------------------
-  // TRACK STORAGE
+  // 18M. TRACK NVS
   // --------------------------------------------------------------------------
 
   int32_t savedSpan;
+
   int32_t savedSign;
 
   bool spanUsed;
 
   // --------------------------------------------------------------------------
-  // TRACK DIAGNOSTICS
+  // 18N. TRACK END DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   uint32_t tEndSeq;
@@ -623,6 +872,7 @@ struct Data {
   const char *tEndWhy;
 
   int tEndCount;
+
   int tEndMoved;
 
   float tEndCruise;
@@ -630,39 +880,41 @@ struct Data {
   uint8_t tEndStep;
 
   // --------------------------------------------------------------------------
-  // PID TUNING
-  // --------------------------------------------------------------------------
-
-  float pidKp;
-  float pidKi;
-  float pidKd;
-
-  uint8_t pidField;
-
-  // --------------------------------------------------------------------------
-  // EXISTING PERFORMANCE DIAGNOSTICS
+  // 18O. PERFORMANCE MONITORING
   // --------------------------------------------------------------------------
 
   uint32_t execMaxUs;
+
   uint32_t jitterMaxUs;
 
   uint32_t overruns;
+
   uint32_t timingFaults;
 
   uint32_t telemDropped;
 
   // --------------------------------------------------------------------------
-  // V9 REAL-TIME DIAGNOSTICS
+  // 18P. PID TUNING OLED
   // --------------------------------------------------------------------------
 
-  // Timing aktual.
+  float pidKp;
+
+  float pidKi;
+
+  float pidKd;
+
+  uint8_t pidField;
+
+  // --------------------------------------------------------------------------
+  // 18Q. GPTIMER DIAGNOSTICS
+  // --------------------------------------------------------------------------
+
   uint32_t controlIntervalUs;
 
   uint32_t controlExecUs;
 
   uint32_t controlJitterUs;
 
-  // Timer hardware.
   bool timerOK;
 
   bool timingStable;
@@ -671,11 +923,10 @@ struct Data {
 
   uint32_t timerTimeouts;
 
-  // Frekuensi aktual loop.
   float controlHzActual;
 
   // --------------------------------------------------------------------------
-  // V9 ADC DMA DIAGNOSTICS
+  // 18R. ADC DMA DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   bool adcDataOK;
@@ -693,61 +944,80 @@ struct Data {
   uint32_t adcReadErrors;
 
   // --------------------------------------------------------------------------
-  // V9 MOTOR OUTPUT DIAGNOSTICS
+  // 18S. PWM HARDWARE DIAGNOSTICS
   // --------------------------------------------------------------------------
 
-  // Perintah PWM sebelum pembatas output.
+  // Output controller skala V8.
+
   float pwmCommand;
 
-  // PWM kontrol yang benar-benar diterapkan
-  // dalam satuan legacy +/-1023.
+  // Output setelah kuantisasi LEDC,
+  // dikonversi kembali ke skala V8.
+
   float pwmApplied;
 
-  // Duty hardware bertanda +/-2047.
+  // Signed hardware PWM 11-bit.
+
   int pwmHardware;
 
-  // Besar duty cycle aktual: 0 - 100%.
+  // Duty cycle aktual.
+
   float pwmDutyPct;
 };
 
+
 // ============================================================================
-// 14. SERIAL TELEMETRY
+// 19. SERIAL TELEMETRY - ORIGINAL FORMAT
 // ============================================================================
 
-// Format lama dipertahankan agar kompatibel
-// dengan pendulum_monitor.py.
+// Format tidak diubah agar
+// kompatibel dengan logger lama
+// dan pengolahan MATLAB.
 
 struct TelemRow {
 
   uint32_t seq;
+
   uint32_t us;
 
   uint8_t page;
+
   uint8_t menu;
+
   uint8_t phase;
+
   uint8_t flags;
 
   int adc;
+
   int count;
+
   int pwm;
+
   int exc;
 
   float theta;
+
   float omega;
+
   float raw;
 
   float pos;
+
   float vel;
 
   float u;
+
   float target;
 
   float energy;
+
   float dtMs;
 };
 
+
 // ============================================================================
-// 15. TELEMETRY FLAGS
+// 20. TELEMETRY FLAGS
 // ============================================================================
 
 constexpr uint8_t F_THETA = 1;
@@ -766,54 +1036,51 @@ constexpr uint8_t F_TRACK = 64;
 
 constexpr uint8_t F_MOTOR = 128;
 
+
 // ============================================================================
-// 16. CONTROL TASK CONTEXT - CORE 1
+// 21. CONTROLLER FORWARD DECLARATION
 // ============================================================================
 
 class Controller;
 
+
+// ============================================================================
+// 22. CONTROL TASK CONTEXT - CORE 1
+// ============================================================================
+
 struct ControlCtx {
+
+  // --------------------------------------------------------------------------
+  // 22A. ORIGINAL V8 CONTROLLER
+  // --------------------------------------------------------------------------
 
   Controller *c = nullptr;
 
-  // --------------------------------------------------------------------------
-  // PUSH BUTTON
-  // --------------------------------------------------------------------------
-
   Button startBtn;
+
   Button stopBtn;
 
   bool armed = false;
 
   bool startPending = false;
+
   bool stopPending = false;
 
   bool blocked = false;
-
-  // --------------------------------------------------------------------------
-  // PID TUNING GESTURES
-  // --------------------------------------------------------------------------
-
-  PidGesture pidGesture = PID_GESTURE_IDLE;
-
-  uint32_t pidPressMs = 0;
-
-  // --------------------------------------------------------------------------
-  // EXISTING SCHEDULER CONTEXT
-  // --------------------------------------------------------------------------
 
   TickType_t wake = 0;
 
   uint32_t prevUs = 0;
 
   uint32_t seq = 0;
+
   uint32_t dropped = 0;
 
-  uint32_t nextTelemUs = 0;
+  // --------------------------------------------------------------------------
+  // 22B. PERFORMANCE DIAGNOSTICS
+  // --------------------------------------------------------------------------
 
-  // --------------------------------------------------------------------------
-  // EXISTING PERFORMANCE STATISTICS
-  // --------------------------------------------------------------------------
+  uint32_t nextTelemUs = 0;
 
   uint32_t execMaxUs = 0;
 
@@ -824,7 +1091,16 @@ struct ControlCtx {
   uint32_t timingFaults = 0;
 
   // --------------------------------------------------------------------------
-  // V9 TIMER SCHEDULER
+  // 22C. PID TUNING BUTTON GESTURES
+  // --------------------------------------------------------------------------
+
+  PidGesture pidGesture =
+      PID_GESTURE_IDLE;
+
+  uint32_t pidPressMs = 0;
+
+  // --------------------------------------------------------------------------
+  // 22D. HARDWARE TIMER
   // --------------------------------------------------------------------------
 
   bool timerStarted = false;
@@ -841,15 +1117,15 @@ struct ControlCtx {
 
   uint32_t lastTimerSequence = 0;
 
+  // --------------------------------------------------------------------------
+  // 22E. REAL-TIME PERFORMANCE
+  // --------------------------------------------------------------------------
+
   uint32_t intervalUs = 0;
 
   uint32_t execUs = 0;
 
   uint32_t jitterUs = 0;
-
-  // --------------------------------------------------------------------------
-  // V9 CONTROL FREQUENCY MEASUREMENT
-  // --------------------------------------------------------------------------
 
   uint32_t perfWindowStartUs = 0;
 
@@ -858,7 +1134,7 @@ struct ControlCtx {
   float controlHzActual = 0;
 
   // --------------------------------------------------------------------------
-  // V9 ADC DMA STATE
+  // 22F. ADC DMA
   // --------------------------------------------------------------------------
 
   AdcReading adcReading = {};
@@ -868,7 +1144,7 @@ struct ControlCtx {
   uint32_t adcStaleCycles = 0;
 
   // --------------------------------------------------------------------------
-  // V9 PWM DIAGNOSTICS
+  // 22G. PWM OUTPUT DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   float pwmCommand = 0;
@@ -878,14 +1154,15 @@ struct ControlCtx {
   int pwmHardware = 0;
 };
 
+
 // ============================================================================
-// 17. MONITOR TASK CONTEXT - CORE 0
+// 23. MONITOR TASK CONTEXT - CORE 0
 // ============================================================================
 
 struct MonitorCtx {
 
   // --------------------------------------------------------------------------
-  // UPDATE INTERVAL
+  // 23A. ORIGINAL V8 MONITORING
   // --------------------------------------------------------------------------
 
   uint32_t lastStatus = 0;
@@ -901,19 +1178,20 @@ struct MonitorCtx {
   uint32_t lastSpanTryMs = 0;
 
   // --------------------------------------------------------------------------
-  // MENU AND CALIBRATION
+  // 23B. OLED AND MENU
   // --------------------------------------------------------------------------
 
   int lastMenu = -1;
 
   int lastStep = -1;
 
-  uint32_t lastGeneration = 0xFFFFFFFFu;
+  uint32_t lastGeneration =
+      0xFFFFFFFFu;
 
   bool lastTrackOK = false;
 
   // --------------------------------------------------------------------------
-  // SERIAL COMMAND
+  // 23C. SERIAL COMMAND BUFFER
   // --------------------------------------------------------------------------
 
   char line[72];
@@ -921,7 +1199,7 @@ struct MonitorCtx {
   int lineLen = 0;
 
   // --------------------------------------------------------------------------
-  // PARAMETER AND TELEMETRY
+  // 23D. CONTROLLER PARAMETERS AND DATA
   // --------------------------------------------------------------------------
 
   Params params;
@@ -929,7 +1207,7 @@ struct MonitorCtx {
   Data d;
 
   // --------------------------------------------------------------------------
-  // FAULT MONITORING
+  // 23E. FAULT MONITORING
   // --------------------------------------------------------------------------
 
   uint32_t lastFaultSeq = 0;
@@ -943,7 +1221,7 @@ struct MonitorCtx {
   int lastPage = -1;
 
   // --------------------------------------------------------------------------
-  // NVS TRACK SPAN
+  // 23F. NVS TRACK SPAN
   // --------------------------------------------------------------------------
 
   int32_t nvsSpan = 0;
@@ -953,7 +1231,7 @@ struct MonitorCtx {
   bool gotData = false;
 
   // --------------------------------------------------------------------------
-  // V9 HARDWARE PERFORMANCE MONITORING
+  // 23G. V9 HARDWARE DIAGNOSTICS
   // --------------------------------------------------------------------------
 
   uint32_t lastTimerMissedTicks = 0;

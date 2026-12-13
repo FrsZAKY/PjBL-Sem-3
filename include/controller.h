@@ -4,9 +4,17 @@
 #include "types.h"
 
 // ============================================================================
-// IP570 V9 HARDWARE OPTIMIZED
-// STATE MACHINE + CONTROLLER
-// Core 1 - Real-Time Control
+// IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
+//
+// Control Algorithm : Original V8
+// Hardware          : V9 Optimized
+//
+// Cascade PID
+// Continuous Friction Compensation
+// Automatic Trim
+// Energy-Based Swing Up
+// Automatic Swing Recovery
+// Hardware ADC DMA + GPTimer + PCNT
 // ============================================================================
 
 class Controller {
@@ -25,8 +33,9 @@ public:
 
   AngleEstimator est;
 
+
   // ==========================================================================
-  // 02. CART POSITION AND ENCODER
+  // 02. CART POSITION AND ENCODER - ORIGINAL V8
   // ==========================================================================
 
   double centerRaw = 0;
@@ -37,21 +46,23 @@ public:
 
   bool posPrevOK = false;
 
+
   // ==========================================================================
-  // 03. PWM CONTROL
+  // 03. PWM OUTPUT - V9 HARDWARE
   // ==========================================================================
 
   int lastPwm = 0;
 
-  // Float dipertahankan sampai dikonversi
-  // menjadi duty hardware 11-bit.
+  // Mempertahankan hasil perhitungan
+  // float sebelum konversi hardware.
 
   float precisePwm = 0;
 
   bool preciseValid = false;
 
+
   // ==========================================================================
-  // 04. PID CONTROLLER
+  // 04. PID CONTROL - ORIGINAL V8
   // ==========================================================================
 
   float integral = 0;
@@ -60,21 +71,32 @@ public:
 
   float tiltState = 0;
 
+
   // ==========================================================================
-  // 05. AUTOMATIC TRIM
+  // 05. AUTOMATIC TRIM - ORIGINAL V8
   // ==========================================================================
 
+  // Koreksi miring otomatis yang
+  // dipertahankan antar-START.
+
   float trim = 0;
+
+  // Trim observer + integral posisi.
 
   float trimObs = 0;
 
   float trimInt = 0;
+
+  // Observer kecepatan dan sudut.
 
   float obsV = 0;
 
   float obsTh = 0;
 
   bool obsInit = false;
+
+  // Nilai trim terakhir ketika
+  // pendulum berada dalam kondisi tenang.
 
   float goodObs = 0;
 
@@ -85,6 +107,7 @@ public:
   bool quietOn = false;
 
   uint32_t balStartMs = 0;
+
 
   // ==========================================================================
   // 06. SYSTEM STATE AND TIMING
@@ -99,6 +122,7 @@ public:
   uint32_t nowMs = 0;
 
   uint32_t brakeUntil = 0;
+
 
   // ==========================================================================
   // 07. HOMING STATE
@@ -122,8 +146,9 @@ public:
 
   bool settleQuiet = false;
 
+
   // ==========================================================================
-  // 08. AUTOMATIC TRACK MEASUREMENT
+  // 08. AUTOMATIC TRACK MEASUREMENT - ORIGINAL V8
   // ==========================================================================
 
   uint32_t tStepMs = 0;
@@ -144,7 +169,8 @@ public:
 
   float tCruise = 0;
 
-  // Arah count encoder terhadap gerakan cart.
+  // Arah perubahan encoder terhadap
+  // arah pergerakan motor.
 
   int tDir = 0;
 
@@ -163,18 +189,26 @@ public:
   float tCruise50 = 0;
 
   float tRates[3] = {
+
     0.0f,
+
     0.0f,
+
     0.0f
   };
+
 
   // ==========================================================================
   // 09. MANUAL TRACK AND NVS REFERENCE
   // ==========================================================================
 
+  // Encoder count ujung kiri
+  // saat Track Manual.
+
   int mLeft = 0;
 
-  // Lebar lintasan tersimpan di NVS.
+  // Lebar lintasan dan arah encoder
+  // yang tersimpan di NVS.
 
   int32_t savedSpan = 0;
 
@@ -182,8 +216,9 @@ public:
 
   bool forceTrack = false;
 
+
   // ==========================================================================
-  // 10. MOTOR STALL PROTECTION
+  // 10. MOTOR STALL PROTECTION - ORIGINAL V8
   // ==========================================================================
 
   bool stallTracking = false;
@@ -192,8 +227,9 @@ public:
 
   int stallCount = 0;
 
+
   // ==========================================================================
-  // 11. SWING UP STATE
+  // 11. SWING UP STATE - ORIGINAL V8
   // ==========================================================================
 
   uint32_t swStartMs = 0;
@@ -203,6 +239,8 @@ public:
   uint32_t blindSince = 0;
 
   uint32_t capUntil = 0;
+
+  // Estimasi energi pendulum.
 
   float eHold = -1.0f;
 
@@ -214,8 +252,9 @@ public:
 
   uint32_t capturedMs = 0;
 
+
   // ==========================================================================
-  // 12. SWING RECOVERY
+  // 12. SWING RECOVERY - ORIGINAL V8
   // ==========================================================================
 
   uint32_t recStartMs = 0;
@@ -230,11 +269,18 @@ public:
 
   int recDir = 0;
 
+  // Dipertahankan untuk pemeriksaan
+  // arah pergerakan saat recovery.
+
   float recBestDistance = 0;
 
+
   // ==========================================================================
-  // 13. PRBS EXCITATION
+  // 13. PRBS EXCITATION - ORIGINAL V8
   // ==========================================================================
+
+  // Digunakan untuk Closed-Loop
+  // Black Box System Identification.
 
   uint16_t lfsr = 0xACE1u;
 
@@ -242,8 +288,27 @@ public:
 
   int excVal = 0;
 
+
   // ==========================================================================
-  // 14. CONTROLLER INITIALIZATION
+  // 14. GENERAL CONTROLLER INFORMATION
+  // ==========================================================================
+
+  bool trackMenu() const;
+
+  bool motionPage() const;
+
+  // Menghitung energi pendulum:
+  //
+  // E = cos(theta) + L*omega^2/(2*g)
+
+  float energyOf(
+      float thDeg,
+      float wDps
+  ) const;
+
+
+  // ==========================================================================
+  // 15. CONTROLLER INITIALIZATION
   // ==========================================================================
 
   void init(
@@ -256,53 +321,53 @@ public:
 
   void refreshMap();
 
-  bool trackMenu() const;
-
-  bool motionPage() const;
-
-  // Energi pendulum.
-
-  float energyOf(
-      float thDeg,
-      float wDps
-  ) const;
 
   // ==========================================================================
-  // 15. SENSOR PROCESSING
+  // 16. SENSOR PROCESSING - ORIGINAL V8
   // ==========================================================================
+
+  // Posisi dan kecepatan cart
+  // berdasarkan encoder PCNT.
 
   void updatePosition(
       const Sample &s
   );
 
+  // Sudut, kecepatan sudut,
+  // dan energi pendulum.
+
   void updateSensors(
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 16. V9 HARDWARE VALIDATION
+  // 17. HARDWARE VALIDATION - V9
   // ==========================================================================
 
-  // Memeriksa validitas:
-  // - ADC DMA
-  // - Data ADC terbaru
-  // - Overflow ADC
-  // - Encoder PCNT
-  // - GPTimer
-  // - Interval sampling
-  // - Stabilitas timing jika diperlukan
-  // - Limit switch
+  // Validasi ADC DMA, GPTimer,
+  // encoder, dan limit switch.
   //
-  // Return nullptr jika seluruh kondisi valid.
+  // Validitas hardware ADC harus
+  // dibedakan dari validitas sudut.
+  //
+  // Sektor buta potensiometer bukan
+  // berarti ADC DMA mengalami error.
+  //
+  // Return nullptr jika kondisi valid.
 
   const char *hardwareReason(
       const Sample &s,
       bool requireStable
   ) const;
 
+
   // ==========================================================================
-  // 17. START CONDITION
+  // 18. START CONDITION
   // ==========================================================================
+
+  // Syarat START berdasarkan V8,
+  // ditambah pemeriksaan hardware.
 
   const char *startReason(
       const Sample &s
@@ -312,8 +377,9 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 18. GENERAL CONTROLLER FUNCTIONS
+  // 19. GENERAL CONTROL FUNCTIONS
   // ==========================================================================
 
   void resetControl();
@@ -327,73 +393,92 @@ public:
 
   void stop();
 
+
   // ==========================================================================
-  // 19. EDGE AND MOTOR PROTECTION
+  // 20. EDGE PROTECTION - ORIGINAL V8
   // ==========================================================================
 
-  // Proteksi berdasarkan estimasi
-  // posisi berhenti cart.
+  // Prediksi posisi berhenti cart:
+  //
+  // pStop = posisi + kecepatan * waktu rem
+  //
+  // Cart boleh bergerak cepat ketika
+  // menangkap pendulum, selama posisi
+  // berhenti masih dalam batas aman.
 
   const char *edgeRisk(
       float limit
   ) const;
 
-  // Deteksi motor macet.
+
+  // ==========================================================================
+  // 21. MOTOR STALL DETECTION - ORIGINAL V8
+  // ==========================================================================
 
   bool stallCheck(
       const Sample &s,
       const char *msg
   );
 
+
   // ==========================================================================
-  // 20. FRICTION COMPENSATION
+  // 22. CONTINUOUS FRICTION COMPENSATION - ORIGINAL V8
   // ==========================================================================
+
+  // Rumus:
+  //
+  // out = u + FRIC * tanh(LPF(u) / FRICW)
+  //
+  // Tidak menggunakan:
+  // - Minimum PWM paksa 250
+  // - Deadband PWM 5
+  // - Fungsi minimumDrive()
+  //
+  // Tujuannya menjaga respons motor
+  // tetap halus ketika sudut mendekati nol.
 
   float frictionComp(
       float u,
       float dt
   );
 
-  // ==========================================================================
-  // 21. V9 MINIMUM PWM MANAGEMENT
-  // ==========================================================================
-
-  // Penerapan minimum PWM secara selektif.
-  //
-  // - PWM nol tetap nol.
-  // - Tidak memaksakan PWM saat proteksi aktif.
-  // - Tidak melampaui PWM_MAX.
-  // - Digunakan sebelum soft limit
-  //   dan proteksi akhir controller.
-  //
-  // Motor driver tidak menaikkan kembali PWM
-  // setelah controller melakukan pembatasan.
-
-  float minimumDrive(
-      float u
-  ) const;
 
   // ==========================================================================
-  // 22. MODE MANAGEMENT
+  // 23. MODE MANAGEMENT
   // ==========================================================================
+
+  // Menangani:
+  // - Calibration
+  // - Balance
+  // - Swing Up
+  // - Track
+  // - Track Manual
+  // - PID Tuning
 
   void openMode();
 
-  // Merekam titik kalibrasi sudut.
+
+  // ==========================================================================
+  // 24. ANGLE CALIBRATION - ORIGINAL V8
+  // ==========================================================================
 
   void capture(
       const Sample &s
   );
 
-  // Hasil penyimpanan kalibrasi dari Core 0.
-
   void saved(
       const StorageResult &result
   );
 
+
   // ==========================================================================
-  // 23. AUTOMATIC TRACK MEASUREMENT
+  // 25. AUTOMATIC TRACK MEASUREMENT - ORIGINAL V8
   // ==========================================================================
+
+  // Fungsi asli dipertahankan.
+  //
+  // Aktivasi mode mengikuti
+  // ALLOW_STALL_TRACK di config.h.
 
   void startTrack(
       const Sample &s
@@ -418,12 +503,13 @@ public:
       bool manual
   );
 
+
   // ==========================================================================
-  // 24. MANUAL TRACK MEASUREMENT
+  // 26. MANUAL TRACK MEASUREMENT
   // ==========================================================================
 
-  // START di ujung kiri.
-  // START kembali di ujung kanan.
+  // START pertama di ujung kiri.
+  // START kedua di ujung kanan.
   //
   // Span dan arah encoder disimpan
   // melalui NVS pada Core 0.
@@ -432,33 +518,36 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 25. RIGHT END REFERENCE
+  // 27. RIGHT END REFERENCE
   // ==========================================================================
 
-  // Cart diletakkan secara manual di
-  // ujung kanan lintasan.
+  // Fitur workflow terbaru.
   //
-  // Referensi encoder dibentuk kembali
-  // berdasarkan count aktual, savedSpan,
-  // dan savedSign.
+  // Pengguna mengonfirmasi posisi
+  // cart di ujung kanan.
   //
-  // Tidak perlu mengulang Track Manual
-  // jika span tersimpan masih valid.
+  // Encoder kemudian direferensikan
+  // menggunakan span tersimpan.
+  //
+  // Tidak mengubah algoritma PID
+  // maupun Energy-Based Swing Up.
 
   bool referenceRight(
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 26. HOMING TO CENTER
+  // 28. HOMING TO CENTER
   // ==========================================================================
 
   // confirmedRight hanya true setelah
-  // pengguna mengonfirmasi posisi kanan.
+  // posisi kanan dikonfirmasi.
   //
-  // Homing dari ujung kanan hanya boleh
-  // menggerakkan cart ke arah tengah.
+  // Parameter kecepatan dan logika
+  // homing tetap berdasarkan V8.
 
   void startHome(
       const Sample &s,
@@ -477,37 +566,72 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 27. OUTER POSITION CONTROL
+  // 29. OUTER POSITION CONTROLLER - ORIGINAL V8
   // ==========================================================================
+
+  // Posisi cart -> target sudut.
+  //
+  // Menggunakan parameter:
+  // - posKp
+  // - posKd
+  // - posMaxTilt
+  // - posTiltRate
+  //
+  // Termasuk tambahan damping
+  // dan koreksi ketika catching.
 
   float positionTilt(
       float dt,
       bool catching
   );
 
+
   // ==========================================================================
-  // 28. AUTOMATIC TRIM CONTROL
+  // 30. AUTOMATIC TRIM - ORIGINAL V8
   // ==========================================================================
+
+  // Pengamat akselerasi cart dan
+  // integral posisi untuk mengoreksi
+  // kesalahan titik nol sudut.
 
   void updateTrim(
       float dt,
       bool catching
   );
 
+  // Mempertahankan nilai trim
+  // terakhir pada kondisi tenang.
+
   void keepGoodTrim();
 
+
   // ==========================================================================
-  // 29. EXCITATION SIGNAL
+  // 31. PRBS EXCITATION - ORIGINAL V8
   // ==========================================================================
 
   int excitation(
       uint32_t ms
   );
 
+
   // ==========================================================================
-  // 30. PID BALANCE CONTROL
+  // 32. CASCADE PID BALANCE - ORIGINAL V8
   // ==========================================================================
+
+  // Inner loop:
+  //
+  // u = KP*error
+  //   + KI*integral
+  //   + KD*omega
+  //   + PRBS
+  //
+  // Output menggunakan continuous
+  // friction compensation.
+  //
+  // Integral anti-windup tetap
+  // mengikuti algoritma V8.
 
   void startBalance(
       const Sample &s
@@ -517,9 +641,23 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 31. SWING UP CONTROL
+  // 33. ENERGY-BASED SWING UP - ORIGINAL V8
   // ==========================================================================
+
+  // Swing dimulai dengan kick
+  // mengikuti periode alami.
+  //
+  // Pompa energi:
+  //
+  // u = SKE*(E-Eref)*sin(theta)
+  //
+  // Dilanjutkan koreksi posisi
+  // dan kecepatan cart.
+  //
+  // Jika memenuhi syarat capture,
+  // controller beralih ke PID Balance.
 
   void startSwing(
       const Sample &s
@@ -529,9 +667,24 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 32. SWING UP RECOVERY
+  // 34. AUTOMATIC SWING RECOVERY - ORIGINAL V8
   // ==========================================================================
+
+  // Jika gagal Balance dalam mode Swing:
+  //
+  // - Rem cart
+  // - Kembali menuju tengah
+  // - Tunggu cart stabil
+  // - Lanjutkan Swing
+  //
+  // Tidak ada batas jumlah retry
+  // tambahan seperti V9 sebelumnya.
+  //
+  // Proteksi hardware, batas lintasan,
+  // timeout recovery, dan STOP
+  // tetap berlaku.
 
   bool swingRecover(
       const Sample &s,
@@ -542,29 +695,38 @@ public:
       const Sample &s
   );
 
+
   // ==========================================================================
-  // 33. COMMAND AND STATE MACHINE
+  // 35. COMMAND AND STATE MACHINE
   // ==========================================================================
+
+  // Serial command dan pemilihan mode.
 
   void go(
       char cmd,
       const Sample &s
   );
 
+  // Satu siklus controller.
+  //
+  // Dipanggil oleh GPTimer task
+  // pada Core 1.
+
   void tick(
       const Sample &s,
       char cmd
   );
 
+
   // ==========================================================================
-  // 34. MOTOR ACTIVE STATUS
+  // 36. MOTOR ENABLE STATUS
   // ==========================================================================
 
-  // true  = driver aktif.
-  // false = coast, EN LOW.
+  // true:
+  // Driver aktif, PWM 0 = brake.
   //
-  // Jika aktif dan PWM nol,
-  // motor berada dalam kondisi brake.
+  // false:
+  // Driver disabled, motor coast.
 
   bool motorActive(
       uint32_t ms

@@ -5,238 +5,170 @@
 #include "tasks.h"
 
 #include <Arduino.h>
+
 #include <esp32-hal-cpu.h>
+#include <esp32-hal-ledc.h>
+
 #include <driver/ledc.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+
 // ============================================================================
-// IP570 V9 HARDWARE OPTIMIZED
+// IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
+// REVISION: PWM FREQUENCY VALIDATION FIX
 //
-// Microcontroller : ESP32-WROOM-32E
-// CPU             : 240 MHz Dual Core
-// Control         : GPTimer 500 Hz
-// ADC             : Continuous DMA 32 kHz
-// Encoder         : Hardware PCNT
-// PWM             : 11-bit / 20 kHz
-// Telemetry       : 200 Hz
+// ESP32-WROOM-32E
+//
+// Algorithm : Original V8
+// Hardware  : V9 Optimized
+//
+// CPU            : 240 MHz
+// APB            : 80 MHz
+// Control Core   : Core 1
+// Monitor Core   : Core 0
+// Scheduler      : GPTimer
+// ADC            : Continuous DMA 32 kHz
+// PWM            : LEDC 11-bit / 20 kHz
+// Encoder        : Hardware PCNT x4
+//
+// Initial control validation : 200 Hz
+// Final control target       : 500 Hz
 // ============================================================================
 
+
 // ============================================================================
-// 01. SYSTEM FAILURE HANDLER
+// 01. SAFE INITIALIZATION FAILURE
 // ============================================================================
 
-static void bootFail(const char *reason) {
-
-  // Pastikan driver motor selalu disabled
-  // apabila inisialisasi sistem gagal.
+static void startupFail(const char *reason) {
 
   digitalWrite(EN, LOW);
 
   Serial.printf(
-      "I,BOOT FAIL: %s - MOTOR OFF\n",
+      "I,STARTUP FAIL: %s - MOTOR OFF\n",
       reason
   );
-
-  // Tidak menjalankan task kontrol
-  // apabila inisialisasi gagal.
 }
 
+
 // ============================================================================
-// 02. SAFE GPIO INITIALIZATION
+// 02. GPIO INITIALIZATION
 // ============================================================================
 
 static void setupGPIO() {
 
-  // --------------------------------------------------------------------------
-  // MOTOR DRIVER
-  // --------------------------------------------------------------------------
+  // Motor enable - first priority.
 
   pinMode(EN, OUTPUT);
-
   digitalWrite(EN, LOW);
 
-  pinMode(RPWM, OUTPUT);
+  // Motor PWM.
 
+  pinMode(RPWM, OUTPUT);
   digitalWrite(RPWM, LOW);
 
   pinMode(LPWM, OUTPUT);
-
   digitalWrite(LPWM, LOW);
 
-  // --------------------------------------------------------------------------
-  // CURRENT SENSE
-  // --------------------------------------------------------------------------
+  // Current sense - belum digunakan.
 
   pinMode(R_IS, INPUT);
-
   pinMode(L_IS, INPUT);
 
-  // --------------------------------------------------------------------------
-  // POTENTIOMETER
-  // --------------------------------------------------------------------------
+  // Angle potentiometer.
+  //
+  // ADC Continuous DMA dikonfigurasi
+  // oleh setupADC() pada Core 1.
+  //
+  // Jangan menggunakan analogRead()
+  // atau konfigurasi ADC one-shot.
 
   pinMode(ANGLE_PIN, INPUT);
 
-  // Jangan menggunakan analogRead(),
-  // analogReadResolution(), atau
-  // analogSetPinAttenuation().
-  //
-  // ADC dikonfigurasi langsung melalui
-  // ESP-IDF Continuous DMA pada Core 1.
-
-  // --------------------------------------------------------------------------
-  // ENCODER
-  // --------------------------------------------------------------------------
+  // Encoder.
 
   pinMode(ENC_A, INPUT);
-
   pinMode(ENC_B, INPUT);
 
-  // --------------------------------------------------------------------------
-  // PUSH BUTTON
-  // --------------------------------------------------------------------------
+  // Push buttons.
 
-  pinMode(
-      BTN_START,
-      INPUT_PULLUP
-  );
+  pinMode(BTN_START, INPUT_PULLUP);
+  pinMode(BTN_STOP, INPUT_PULLUP);
 
-  pinMode(
-      BTN_STOP,
-      INPUT_PULLUP
-  );
+  // Optional limit switches.
 
-  // --------------------------------------------------------------------------
-  // LIMIT SWITCH
-  // --------------------------------------------------------------------------
+  if (LIMIT_L >= 0)
+    pinMode(LIMIT_L, INPUT_PULLUP);
 
-  if (LIMIT_L >= 0) {
-
-    pinMode(
-        LIMIT_L,
-        INPUT_PULLUP
-    );
-  }
-
-  if (LIMIT_R >= 0) {
-
-    pinMode(
-        LIMIT_R,
-        INPUT_PULLUP
-    );
-  }
+  if (LIMIT_R >= 0)
+    pinMode(LIMIT_R, INPUT_PULLUP);
 }
 
+
 // ============================================================================
-// 03. CPU PERFORMANCE CONFIGURATION
+// 03. CPU AND RTOS CONFIGURATION
 // ============================================================================
 
 static bool setupCPU() {
 
-  // Pastikan ESP32 memiliki dua core.
+  // Verify dual core.
 
   if (ESP.getChipCores() != 2) {
 
-    Serial.println(
-        "I,DUAL CORE REQUIRED"
-    );
-
+    startupFail("DUAL CORE REQUIRED");
     return false;
   }
 
-  // Pastikan CPU bekerja pada 240 MHz.
+  // Configure CPU frequency.
 
-  if (
-      getCpuFrequencyMhz() !=
-      CPU_FREQ_MHZ
-  ) {
+  if (getCpuFrequencyMhz() != CPU_FREQ_MHZ) {
 
-    if (
-        !setCpuFrequencyMhz(
-            CPU_FREQ_MHZ
-        )
-    ) {
+    if (!setCpuFrequencyMhz(CPU_FREQ_MHZ)) {
 
-      Serial.println(
-          "I,CPU FREQUENCY SET FAIL"
-      );
-
+      startupFail("CPU CLOCK CONFIG");
       return false;
     }
   }
 
-  uint32_t cpuFrequency =
-      getCpuFrequencyMhz();
+  if (getCpuFrequencyMhz() != CPU_FREQ_MHZ) {
 
-  uint32_t apbFrequency =
-      getApbFrequency();
-
-  if (
-      cpuFrequency != CPU_FREQ_MHZ
-  ) {
-
-    Serial.println(
-        "I,CPU FREQUENCY INVALID"
-    );
-
+    startupFail("CPU CLOCK INVALID");
     return false;
   }
 
-  // LEDC memerlukan clock APB 80 MHz
-  // untuk konfigurasi PWM 20 kHz 11-bit.
+  // Verify APB clock.
 
-  if (
-      apbFrequency != 80000000u
-  ) {
+  uint32_t apbFrequency = getApbFrequency();
 
-    Serial.println(
-        "I,APB CLOCK INVALID"
-    );
+  if (apbFrequency != 80000000UL) {
 
+    startupFail("APB CLOCK INVALID");
     return false;
   }
 
-  // FreeRTOS tick tetap 1 ms.
-  //
-  // Sampling PID menggunakan GPTimer,
-  // tetapi timeout dan delay task
-  // masih menggunakan FreeRTOS.
+  // Verify FreeRTOS tick rate.
 
-  if (
-      configTICK_RATE_HZ != 1000
-  ) {
+  if (configTICK_RATE_HZ != 1000) {
 
-    Serial.println(
-        "I,RTOS TICK INVALID"
-    );
-
+    startupFail("RTOS TICK INVALID");
     return false;
   }
-
-  Serial.printf(
-
-      "I,CPU=%lu MHz APB=%lu Hz "
-      "CORES=%u RTOS=%lu Hz\n",
-
-      (unsigned long)cpuFrequency,
-
-      (unsigned long)apbFrequency,
-
-      unsigned(ESP.getChipCores()),
-
-      (unsigned long)configTICK_RATE_HZ
-  );
 
   return true;
 }
 
+
 // ============================================================================
-// 04. PWM HARDWARE INITIALIZATION
+// 04. HARDWARE PWM INITIALIZATION - FIXED
 // ============================================================================
 
 static bool setupPWM() {
 
-  // Driver tetap disabled selama
-  // konfigurasi peripheral LEDC.
+  // Motor harus tetap OFF
+  // selama konfigurasi LEDC.
 
   digitalWrite(EN, LOW);
 
@@ -244,16 +176,9 @@ static bool setupPWM() {
   // LEDC CLOCK SOURCE
   // --------------------------------------------------------------------------
 
-  if (
-      !ledcSetClockSource(
-          LEDC_USE_APB_CLK
-      )
-  ) {
+  if (!ledcSetClockSource(LEDC_USE_APB_CLK)) {
 
-    Serial.println(
-        "I,LEDC APB CLOCK FAIL"
-    );
-
+    startupFail("LEDC APB CLOCK");
     return false;
   }
 
@@ -261,21 +186,19 @@ static bool setupPWM() {
   // RIGHT PWM
   // --------------------------------------------------------------------------
 
-  bool rightOK = ledcAttach(
+  if (!ledcAttach(
+          RPWM,
+          PWM_FREQ,
+          PWM_BITS
+      )) {
 
-      RPWM,
+    startupFail("RPWM INIT");
+    return false;
+  }
 
-      PWM_FREQ,
+  if (!ledcWrite(RPWM, 0)) {
 
-      PWM_BITS
-  );
-
-  if (!rightOK) {
-
-    Serial.println(
-        "I,RPWM INIT FAIL"
-    );
-
+    startupFail("RPWM ZERO");
     return false;
   }
 
@@ -283,513 +206,438 @@ static bool setupPWM() {
   // LEFT PWM
   // --------------------------------------------------------------------------
 
-  bool leftOK = ledcAttach(
+  if (!ledcAttach(
+          LPWM,
+          PWM_FREQ,
+          PWM_BITS
+      )) {
 
-      LPWM,
-
-      PWM_FREQ,
-
-      PWM_BITS
-  );
-
-  if (!leftOK) {
-
-    ledcWrite(RPWM, 0);
-
-    Serial.println(
-        "I,LPWM INIT FAIL"
-    );
-
+    startupFail("LPWM INIT");
     return false;
   }
 
-  motorCoast();
+  if (!ledcWrite(LPWM, 0)) {
+
+    startupFail("LPWM ZERO");
+    return false;
+  }
 
   // --------------------------------------------------------------------------
-  // PWM FREQUENCY VALIDATION
+  // VERIFY PWM FREQUENCY - BUG FIX
+  // --------------------------------------------------------------------------
+  //
+  // Arduino ESP32 Core 3.3.11:
+  //
+  // ledcReadFreq() dapat mengembalikan
+  // 0 Hz ketika duty cycle = 0.
+  //
+  // Hal tersebut menyebabkan false fault
+  // PWM FREQ FAIL pada versi sebelumnya.
+  //
+  // Gunakan ledcChangeFrequency() untuk
+  // konfigurasi sekaligus mendapatkan
+  // frekuensi aktual timer LEDC.
+  //
+  // EN tetap LOW.
+  // Motor tidak bergerak.
   // --------------------------------------------------------------------------
 
   uint32_t freqR = ledcChangeFrequency(
-
       RPWM,
-
       PWM_FREQ,
-
       PWM_BITS
   );
 
   uint32_t freqL = ledcChangeFrequency(
-
       LPWM,
-
       PWM_FREQ,
-
       PWM_BITS
   );
 
-  motorCoast();
+  // Pastikan kedua duty cycle kembali nol.
 
-  // Toleransi frekuensi 1%.
-
-  const uint32_t minFreq =
-
-      PWM_FREQ -
-      PWM_FREQ / 100;
-
-  const uint32_t maxFreq =
-
-      PWM_FREQ +
-      PWM_FREQ / 100;
-
-  if (
-
-      freqR < minFreq ||
-
-      freqR > maxFreq ||
-
-      freqL < minFreq ||
-
-      freqL > maxFreq
-
-  ) {
-
-    Serial.printf(
-
-        "I,PWM FREQ FAIL "
-        "R=%lu L=%lu\n",
-
-        (unsigned long)freqR,
-
-        (unsigned long)freqL
-    );
-
-    motorCoast();
-
-    return false;
-  }
-
-  // Validasi kedua output PWM nol.
-
-  bool zeroR =
-      ledcWrite(RPWM, 0);
-
-  bool zeroL =
-      ledcWrite(LPWM, 0);
+  bool zeroR = ledcWrite(RPWM, 0);
+  bool zeroL = ledcWrite(LPWM, 0);
 
   if (!zeroR || !zeroL) {
 
     motorCoast();
 
-    Serial.println(
-        "I,PWM ZERO FAIL"
+    startupFail("PWM ZERO AFTER CONFIG");
+    return false;
+  }
+
+  // Frequency tolerance: +/- 1%.
+
+  constexpr uint32_t tolerance =
+      PWM_FREQ / 100;
+
+  constexpr uint32_t freqMin =
+      PWM_FREQ - tolerance;
+
+  constexpr uint32_t freqMax =
+      PWM_FREQ + tolerance;
+
+  if (
+      freqR < freqMin ||
+      freqR > freqMax ||
+      freqL < freqMin ||
+      freqL > freqMax
+  ) {
+
+    motorCoast();
+
+    Serial.printf(
+        "I,PWM FREQ FAIL R=%lu L=%lu\n",
+        (unsigned long)freqR,
+        (unsigned long)freqL
     );
+
+    startupFail("PWM FREQUENCY");
 
     return false;
   }
 
-  digitalWrite(EN, LOW);
+  // --------------------------------------------------------------------------
+  // FINAL MOTOR SAFE STATE
+  // --------------------------------------------------------------------------
+
+  motorCoast();
+
+  if (!getMotorOutput().valid) {
+
+    startupFail("PWM OUTPUT INVALID");
+    return false;
+  }
 
   Serial.printf(
-
-      "I,PWM OK "
-      "R=%luHz L=%luHz "
-      "RES=%d-bit HW_MAX=%d\n",
+      "I,PWM INIT OK R=%luHz L=%luHz "
+      "BITS=%d LOGICAL_MAX=%d HW_MAX=%d\n",
 
       (unsigned long)freqR,
-
       (unsigned long)freqL,
 
       PWM_BITS,
-
+      PWM_LIMIT,
       PWM_HW_LIMIT
-  );
-
-  Serial.printf(
-
-      "I,PWM CONTROL "
-      "MIN=%d MAX=%d "
-      "SCALE=%.6f SIGN=%d\n",
-
-      PWM_MIN,
-
-      PWM_MAX,
-
-      double(PWM_HW_SCALE),
-
-      MOTOR_SIGN
   );
 
   return true;
 }
 
+
 // ============================================================================
-// 05. COMMUNICATION QUEUE INITIALIZATION
+// 05. FREERTOS QUEUE INITIALIZATION
 // ============================================================================
 
 static bool setupQueues() {
 
-  // Latest controller data.
+  // Controller telemetry.
 
   telemetry = xQueueCreate(
-
       1,
-
       sizeof(Data)
   );
 
-  // Serial and menu commands.
+  // Command queue.
 
   commands = xQueueCreate(
-
       CMD_QUEUE_LEN,
-
       sizeof(char)
   );
 
-  // Boot data from Core 0.
+  // Boot information.
 
   bootQueue = xQueueCreate(
-
       1,
-
       sizeof(BootInfo)
   );
 
-  // Calibration save request.
+  // Calibration storage request.
 
   saveQueue = xQueueCreate(
-
       1,
-
       sizeof(AngleCal)
   );
 
-  // Calibration save result.
+  // Calibration storage result.
 
   saveResultQueue = xQueueCreate(
-
       1,
-
       sizeof(StorageResult)
   );
 
-  // Live parameter update.
+  // Parameter update.
 
   paramQueue = xQueueCreate(
-
       1,
-
       sizeof(Params)
   );
 
   // Serial telemetry buffer.
 
   telemQueue = xQueueCreate(
-
       TELEM_QUEUE_LEN,
-
       sizeof(TelemRow)
   );
 
   // PID tuning save request.
 
   pidSaveQueue = xQueueCreate(
-
       1,
-
       sizeof(Params)
   );
 
   // PID tuning save result.
 
   pidSaveResultQueue = xQueueCreate(
-
       1,
-
       sizeof(PidTuneResult)
   );
 
-  // Flash / NVS interlock.
+  // Flash access mutex.
 
-  flashLock =
-      xSemaphoreCreateMutex();
+  flashLock = xSemaphoreCreateMutex();
 
-  // --------------------------------------------------------------------------
-  // VALIDATE ALL QUEUES
-  // --------------------------------------------------------------------------
+  // Verify all queues and mutex.
 
   if (
-
       !telemetry ||
-
       !commands ||
-
       !bootQueue ||
-
       !saveQueue ||
-
       !saveResultQueue ||
-
       !paramQueue ||
-
       !telemQueue ||
-
       !pidSaveQueue ||
-
       !pidSaveResultQueue ||
-
       !flashLock
-
   ) {
 
-    Serial.println(
-        "I,QUEUE OR MUTEX INIT FAIL"
-    );
-
+    startupFail("QUEUE / MUTEX INIT");
     return false;
   }
 
-  // GPTimer semaphore tidak dibuat di sini.
-  //
-  // controlTickSemaphore dibuat oleh
-  // setupControlTimer() pada Core 1.
-
   Serial.printf(
-
-      "I,QUEUE OK "
-      "TELEM=%d ROWS "
-      "ROW_SIZE=%u DATA_SIZE=%u\n",
-
+      "I,QUEUE INIT OK TELEM=%d ROW_BYTES=%u\n",
       TELEM_QUEUE_LEN,
-
-      unsigned(sizeof(TelemRow)),
-
-      unsigned(sizeof(Data))
+      unsigned(sizeof(TelemRow))
   );
 
   return true;
 }
 
+
 // ============================================================================
-// 06. START DUAL CORE TASKS
+// 06. HARDWARE CONFIGURATION REPORT
+// ============================================================================
+
+static void printHardwareConfig() {
+
+  Serial.println();
+
+  Serial.println(
+      "========================================"
+  );
+
+  Serial.println(
+      " IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC"
+  );
+
+  Serial.println(
+      " Algorithm V8 + Hardware V9"
+  );
+
+  Serial.println(
+      " Kelompok C1 - ITS DTEO"
+  );
+
+  Serial.println(
+      " PWM FREQUENCY VALIDATION FIX"
+  );
+
+  Serial.println(
+      "========================================"
+  );
+
+  Serial.printf(
+      "I,CPU=%luMHz APB=%luHz CORES=%u\n",
+      (unsigned long)getCpuFrequencyMhz(),
+      (unsigned long)getApbFrequency(),
+      unsigned(ESP.getChipCores())
+  );
+
+  Serial.printf(
+      "I,RTOS TICK=%luHz\n",
+      (unsigned long)configTICK_RATE_HZ
+  );
+
+  Serial.printf(
+      "I,CONTROL CORE=%d PRIORITY=%d STACK=%lu\n",
+      CONTROL_CORE,
+      CONTROL_PRIORITY,
+      (unsigned long)CONTROL_STACK_SIZE
+  );
+
+  Serial.printf(
+      "I,MONITOR CORE=%d PRIORITY=%d STACK=%lu\n",
+      MONITOR_CORE,
+      MONITOR_PRIORITY,
+      (unsigned long)MONITOR_STACK_SIZE
+  );
+
+  Serial.printf(
+      "I,CONTROL TARGET=%luHz PERIOD=%luus\n",
+      (unsigned long)CONTROL_HZ,
+      (unsigned long)SAMPLE_US
+  );
+
+  Serial.printf(
+      "I,GPTIMER=%luHz ALARM=%lu\n",
+      (unsigned long)CONTROL_TIMER_HZ,
+      (unsigned long)CONTROL_TIMER_ALARM
+  );
+
+  Serial.printf(
+      "I,ADC DMA TARGET=%luHz BITS=%d "
+      "SAMPLES=%d TRIM=%d\n",
+
+      (unsigned long)ADC_SAMPLE_HZ,
+      ADC_BITS,
+      ADC_SAMPLES,
+      ADC_TRIM
+  );
+
+  Serial.printf(
+      "I,PWM TARGET=%dHz BITS=%d "
+      "LOGICAL=%d HW=%d SIGN=%d\n",
+
+      PWM_FREQ,
+      PWM_BITS,
+      PWM_LIMIT,
+      PWM_HW_LIMIT,
+      MOTOR_SIGN
+  );
+
+  Serial.printf(
+      "I,TRACK LENGTH=%.1fmm\n",
+      double(TRACK_MM)
+  );
+
+  Serial.printf(
+      "I,FREE HEAP=%lu\n",
+      (unsigned long)ESP.getFreeHeap()
+  );
+
+  Serial.println(
+      "I,CONTROL LOGIC=V8 CASCADE PID + AUTO TRIM"
+  );
+
+  Serial.println(
+      "I,FRICTION=CONTINUOUS V8"
+  );
+
+  Serial.println(
+      "I,FORCED MINIMUM PWM=OFF"
+  );
+
+  Serial.println(
+      "I,SWING=ENERGY BASED V8"
+  );
+
+  Serial.println(
+      "I,PRBS DEFAULT=OFF"
+  );
+
+  Serial.println(
+      "I,MOTOR ENABLE=LOW"
+  );
+
+  Serial.println(
+      "========================================"
+  );
+}
+
+
+// ============================================================================
+// 07. DUAL CORE TASK INITIALIZATION
 // ============================================================================
 
 static bool setupTasks() {
 
   // --------------------------------------------------------------------------
-  // CORE 1 - REAL TIME CONTROL
+  // CORE 1 - REAL-TIME CONTROL
+  // --------------------------------------------------------------------------
+  //
+  // Menunggu bootQueue sampai Core 0
+  // selesai membaca NVS dan menampilkan
+  // loading screen.
   // --------------------------------------------------------------------------
 
-  BaseType_t controlOK =
-
+  BaseType_t controlCreated =
       xTaskCreatePinnedToCore(
 
           controlTask,
-
           "Control",
-
           CONTROL_STACK_SIZE,
-
           nullptr,
-
           CONTROL_PRIORITY,
-
           &controlHandle,
-
           CONTROL_CORE
       );
 
-  if (controlOK != pdPASS) {
+  if (controlCreated != pdPASS) {
 
-    controlHandle = nullptr;
-
-    Serial.println(
-        "I,CONTROL TASK FAIL"
-    );
-
+    startupFail("CONTROL TASK INIT");
     return false;
   }
-
-  // Core 1 menunggu bootQueue.
-  //
-  // ADC DMA dan GPTimer belum berjalan
-  // sampai Core 0 selesai memuat NVS.
 
   // --------------------------------------------------------------------------
   // CORE 0 - MONITORING
   // --------------------------------------------------------------------------
+  //
+  // OLED
+  // Loading screen
+  // Serial
+  // NVS
+  // PID Tuning
+  // Hardware diagnostics
+  // --------------------------------------------------------------------------
 
-  BaseType_t monitorOK =
-
+  BaseType_t monitorCreated =
       xTaskCreatePinnedToCore(
 
           monitorTask,
-
           "Monitor",
-
           MONITOR_STACK_SIZE,
-
           nullptr,
-
           MONITOR_PRIORITY,
-
           &monitorHandle,
-
           MONITOR_CORE
       );
 
-  if (monitorOK != pdPASS) {
-
-    monitorHandle = nullptr;
+  if (monitorCreated != pdPASS) {
 
     // Core 1 masih menunggu bootQueue.
-    // Hapus task agar tidak ada task
-    // yang tertinggal saat boot gagal.
+    // Hentikan agar tidak berjalan parsial.
 
-    if (controlHandle) {
+    if (controlHandle != nullptr) {
 
       vTaskDelete(controlHandle);
-
       controlHandle = nullptr;
     }
 
-    Serial.println(
-        "I,MONITOR TASK FAIL"
-    );
-
+    startupFail("MONITOR TASK INIT");
     return false;
   }
 
-  Serial.printf(
-
-      "I,CONTROL TASK CORE=%d "
-      "PRIORITY=%d STACK=%lu\n",
-
-      CONTROL_CORE,
-
-      CONTROL_PRIORITY,
-
-      (unsigned long)CONTROL_STACK_SIZE
-  );
-
-  Serial.printf(
-
-      "I,MONITOR TASK CORE=%d "
-      "PRIORITY=%d STACK=%lu\n",
-
-      MONITOR_CORE,
-
-      MONITOR_PRIORITY,
-
-      (unsigned long)MONITOR_STACK_SIZE
+  Serial.println(
+      "I,DUAL CORE TASK INIT OK"
   );
 
   return true;
 }
 
-// ============================================================================
-// 07. SYSTEM CONFIGURATION INFORMATION
-// ============================================================================
-
-static void printSystemConfig() {
-
-  Serial.println(
-      "I,================================"
-  );
-
-  Serial.println(
-      "I,IP570 V9 HARDWARE OPTIMIZED"
-  );
-
-  Serial.println(
-      "I,================================"
-  );
-
-  Serial.printf(
-
-      "I,CHIP=%s REV=%u CORES=%u\n",
-
-      ESP.getChipModel(),
-
-      unsigned(ESP.getChipRevision()),
-
-      unsigned(ESP.getChipCores())
-  );
-
-  Serial.printf(
-
-      "I,CPU=%luMHz APB=%luHz\n",
-
-      (unsigned long)getCpuFrequencyMhz(),
-
-      (unsigned long)getApbFrequency()
-  );
-
-  Serial.printf(
-
-      "I,CONTROL TARGET=%luHz "
-      "PERIOD=%luus\n",
-
-      (unsigned long)CONTROL_HZ,
-
-      (unsigned long)SAMPLE_US
-  );
-
-  Serial.printf(
-
-      "I,GPTIMER TARGET=%luHz "
-      "ALARM=%llu ticks\n",
-
-      (unsigned long)CONTROL_TIMER_HZ,
-
-      (unsigned long long)CONTROL_TIMER_ALARM
-  );
-
-  Serial.printf(
-
-      "I,ADC DMA TARGET=%lu samples/s "
-      "RES=%d-bit WINDOW=%d TRIM=%d\n",
-
-      (unsigned long)ADC_SAMPLE_HZ,
-
-      ADC_BITS,
-
-      ADC_SAMPLES,
-
-      ADC_TRIM
-  );
-
-  Serial.printf(
-
-      "I,TELEMETRY=%luHz BAUD=%lu\n",
-
-      (unsigned long)(
-          1000000u / TELEM_US
-      ),
-
-      (unsigned long)SERIAL_BAUD
-  );
-
-  Serial.printf(
-
-      "I,FLASH=%lu bytes "
-      "FREE_HEAP=%lu bytes\n",
-
-      (unsigned long)ESP.getFlashChipSize(),
-
-      (unsigned long)ESP.getFreeHeap()
-  );
-
-  if (
-      LIMIT_L < 0 ||
-      LIMIT_R < 0
-  ) {
-
-    Serial.println(
-        "I,WARNING: LIMIT SWITCH NOT INSTALLED"
-    );
-  }
-}
 
 // ============================================================================
 // 08. MAIN SETUP
@@ -797,148 +645,71 @@ static void printSystemConfig() {
 
 void setup() {
 
-  // --------------------------------------------------------------------------
-  // STEP 1: SAFE GPIO
-  // --------------------------------------------------------------------------
+  // Step 1: Motor safety and GPIO.
 
   setupGPIO();
 
-  // --------------------------------------------------------------------------
-  // STEP 2: SERIAL
-  // --------------------------------------------------------------------------
+  // Step 2: Serial initialization.
 
   Serial.setTxBufferSize(4096);
-
   Serial.begin(SERIAL_BAUD);
 
-  delay(500);
+  // Step 3: CPU and FreeRTOS.
 
-  Serial.println(
-      "I,BOOT START V9 OPT"
-  );
-
-  // --------------------------------------------------------------------------
-  // STEP 3: CPU 240 MHz
-  // --------------------------------------------------------------------------
-
-  if (!setupCPU()) {
-
-    bootFail("CPU CONFIG");
-
+  if (!setupCPU())
     return;
-  }
 
-  // --------------------------------------------------------------------------
-  // STEP 4: HARDWARE PWM
-  // --------------------------------------------------------------------------
+  // Step 4: Hardware report.
 
-  if (!setupPWM()) {
+  printHardwareConfig();
 
-    bootFail("PWM CONFIG");
+  // Step 5: Hardware LEDC PWM.
 
+  if (!setupPWM())
     return;
-  }
 
-  // --------------------------------------------------------------------------
-  // STEP 5: HARDWARE ENCODER
-  // --------------------------------------------------------------------------
-
-  motorCoast();
-
-  Serial.println(
-      "I,PCNT INIT START"
-  );
+  // Step 6: Hardware PCNT encoder.
 
   setupEncoder();
 
-  int initialCount = 0;
+  if (encoder == nullptr) {
 
-  if (
-
-      encoder == nullptr ||
-
-      pcnt_unit_get_count(
-
-          encoder,
-
-          &initialCount
-
-      ) != ESP_OK
-
-  ) {
-
-    bootFail("PCNT CONFIG");
-
+    startupFail("PCNT INIT");
     return;
   }
 
-  Serial.printf(
+  // Step 7: Queues and mutex.
 
-      "I,PCNT OK COUNT=%d\n",
-
-      initialCount
-  );
-
-  // --------------------------------------------------------------------------
-  // STEP 6: QUEUES AND MUTEX
-  // --------------------------------------------------------------------------
-
-  if (!setupQueues()) {
-
-    bootFail("QUEUE CONFIG");
-
+  if (!setupQueues())
     return;
-  }
 
-  // --------------------------------------------------------------------------
-  // STEP 7: SYSTEM INFORMATION
-  // --------------------------------------------------------------------------
+  // Step 8: Dual core tasks.
 
-  printSystemConfig();
-
-  // --------------------------------------------------------------------------
-  // STEP 8: START TASKS
-  // --------------------------------------------------------------------------
-
-  if (!setupTasks()) {
-
-    bootFail("TASK CONFIG");
-
+  if (!setupTasks())
     return;
-  }
 
-  // --------------------------------------------------------------------------
-  // STEP 9: SETUP COMPLETE
-  // --------------------------------------------------------------------------
+  // Step 9: Startup complete.
   //
   // Core 0:
   // - Load NVS
-  // - Send BootInfo
   // - Initialize OLED
-  // - Serial monitoring
+  // - Loading screen Kelompok C1
+  // - Send BootInfo
   //
   // Core 1:
   // - Receive BootInfo
-  // - Initialize ADC DMA
-  // - Initialize GPTimer
-  // - Real-time control
+  // - Setup ADC DMA
+  // - Setup GPTimer
+  // - Start control cycle
   //
-  // Setelah task berjalan, setup() tidak
-  // boleh lagi mengubah output motor.
-  // --------------------------------------------------------------------------
+  // Motor tetap OFF sampai
+  // syarat START terpenuhi.
 
   Serial.println(
-      "I,BOOT TASKS STARTED"
-  );
-
-  Serial.println(
-      "I,WAIT ADC DMA AND GPTIMER INIT"
-  );
-
-  Serial.println(
-      "I,V9 SYSTEM SETUP COMPLETE"
+      "I,MAIN SETUP COMPLETE"
   );
 }
+
 
 // ============================================================================
 // 09. ARDUINO LOOP
@@ -946,17 +717,8 @@ void setup() {
 
 void loop() {
 
-  // Seluruh pekerjaan dilakukan
-  // oleh Control Task dan Monitor Task.
-  //
-  // Arduino loop tidak melakukan:
-  // - PID
-  // - analogRead
-  // - PWM
-  // - OLED
-  // - Serial processing
+  // Semua pekerjaan utama ditangani
+  // oleh kedua task FreeRTOS.
 
-  vTaskDelay(
-      pdMS_TO_TICKS(1000)
-  );
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }
