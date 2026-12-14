@@ -1903,10 +1903,11 @@ void Controller::keepGoodTrim() {
 
 int Controller::excitation(uint32_t ms) {
 
-  if (P.excPwm < 0.5f) {
-
+  // System identification only in manual Balance mode.
+  // Disable during Swing capture/recovery.
+  if (d.menu != MODE_BAL || P.excPwm < 0.5f) {
     excVal = 0;
-
+    excNext = ms;
     return 0;
   }
 
@@ -1915,27 +1916,19 @@ int Controller::excitation(uint32_t ms) {
     excNext = ms + EXC_BIT_MS;
 
     uint16_t bit =
+        ((lfsr >> 0) ^
+         (lfsr >> 2) ^
+         (lfsr >> 3) ^
+         (lfsr >> 5)) & 1u;
 
-        (
-            (lfsr >> 0) ^
-            (lfsr >> 2) ^
-            (lfsr >> 3) ^
-            (lfsr >> 5)
-        ) & 1u;
-
-    lfsr = uint16_t(
-
-        (lfsr >> 1) |
-
-        (bit << 15)
-    );
-
-    excVal = (lfsr & 1u)
-
-        ? int(P.excPwm)
-
-        : -int(P.excPwm);
+    lfsr = uint16_t((lfsr >> 1) | (bit << 15));
   }
+
+  // Apply amplitude changes on the next control sample,
+  // without restarting the pseudo-random sequence.
+  excVal = (lfsr & 1u)
+      ? int(P.excPwm)
+      : -int(P.excPwm);
 
   return excVal;
 }
@@ -2351,27 +2344,27 @@ void Controller::balanceTick(const Sample &s) {
   // PRBS AND PID OUTPUT
   // --------------------------------------------------------------------------
 
-  d.exc = excitation(s.ms);
+  // Keep the original V8 controller independent of the test input.
+  float u = p + P.ki * integral + deriv;
 
-  float u =
-
-      p +
-
-      P.ki * integral +
-
-      deriv +
-
-      d.exc;
-
+  // Telemetry u = PID output before friction and excitation.
   d.rawPWM = u;
 
   // --------------------------------------------------------------------------
   // CONTINUOUS FRICTION - ORIGINAL V8
   // --------------------------------------------------------------------------
 
+  float compensated = frictionComp(u, s.dt);
+
+  // Add the independent reference AFTER nonlinear friction compensation.
+  // Telemetry exc = requested signed PRBS; pwm = applied logical PWM.
+  // Saturation can reduce the effective perturbation, so exclude or
+  // separately analyze saturated intervals during identification.
+  d.exc = excitation(s.ms);
+
   float out = fclamp(
 
-      frictionComp(u, s.dt),
+      compensated + float(d.exc),
 
       -float(PWM_LIMIT),
 

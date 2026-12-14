@@ -625,10 +625,10 @@ public:
   // u = KP*error
   //   + KI*integral
   //   + KD*omega
-  //   + PRBS
   //
-  // Output menggunakan continuous
-  // friction compensation.
+  // Output = clamp(frictionComp(u) + PRBS).
+  // PRBS hanya aktif pada manual Balance.
+  // Telemetry u = PID sebelum kompensasi.
   //
   // Integral anti-windup tetap
   // mengikuti algoritma V8.

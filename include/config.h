@@ -368,7 +368,8 @@ constexpr uint32_t SW_REC_TIMEOUT_MS = 8000;
 
 constexpr float DEF_EXC_PWM = 0.0f;
 
-constexpr uint32_t EXC_BIT_MS = 20;
+// PRBS period for low-frequency closed-loop identification.
+constexpr uint32_t EXC_BIT_MS = 80;
 
 // ============================================================================
 // 16. TELEMETRY - 500 Hz

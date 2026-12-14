@@ -1463,10 +1463,12 @@ static void endIdleWrite() {
 static bool publishParams(
     MonitorCtx &m,
     const Params &np,
-    bool requireIdle = false
+    bool requireIdle = false,
+    TickType_t waitTicks = 0
 ) {
+  // Only monitor task may wait. Core 1 remains non-blocking.
   if (!paramsValid(np) ||
-      xSemaphoreTake(paramGuard, 0) != pdTRUE)
+      xSemaphoreTake(paramGuard, waitTicks) != pdTRUE)
     return false;
 
   Data latest = {};
@@ -1806,9 +1808,24 @@ void handleLine(MonitorCtx &m, char *line) {
       return;
     }
 
-    if (!publishParams(m, np, zoff)) {
+    bool excitationParam =
+        !strcasecmp(PTAB[i].name, "EXC");
+
+    // Avoid rejecting a valid EXC update just because the control
+    // cycle briefly owns the parameter mutex. Bounded wait on Core 0.
+    TickType_t waitTicks = excitationParam ? pdMS_TO_TICKS(5) : 0;
+
+    if (!publishParams(m, np, zoff, waitTicks)) {
       Serial.println("I,PARAM BUSY / PID TUNING");
       return;
+    }
+
+    if (excitationParam) {
+      Serial.printf(
+          "I,EXC QUEUED=%.3f BIT_MS=%lu INJECT=POST_FRIC\\n",
+          double(v),
+          (unsigned long)EXC_BIT_MS
+      );
     }
 
     printParams(m.params);
