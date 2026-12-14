@@ -19,6 +19,8 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <atomic>
+#include "sysid_guard.h"
 
 // ============================================================================
 // IP570 V9.1 - OPTIMIZED ORIGINAL LOGIC
@@ -57,6 +59,35 @@ SemaphoreHandle_t flashLock = nullptr;
 
 static SemaphoreHandle_t paramGuard = nullptr;
 static uint32_t flashEpoch = 0;
+
+// V9.6 experimental acquisition only. Core 1 owns state and motor output.
+struct SidRequest { int pwm; uint32_t duration, sent; bool tog; };
+struct SidEvent { const char *kind; const char *why; uint32_t seq, us; int pwm; uint32_t duration; };
+static QueueHandle_t sidRequests = nullptr, sidEvents = nullptr;
+static std::atomic<bool> sidBusy(false);
+static std::atomic<uint32_t> sidLease(0);
+static SidRequest sidReq = {};
+static bool sidArmed = false, sidRunning = false;
+static uint32_t sidStarted = 0, sidArmedAt = 0;
+static int sidStartCount = 0;
+static bool sidMoved = false;
+static void sidEmit(ControlCtx &x, const char *kind, const char *why) {
+  SidEvent e = {kind, why, x.seq, uint32_t(micros()), sidReq.pwm, sidReq.duration};
+  if (sidEvents) xQueueSend(sidEvents, &e, 0);
+}
+static void sidEnd(ControlCtx &x, const char *why) {
+  if (!sidBusy.load()) return;
+  motorCoast();
+  sidEmit(x, sidRunning ? "END" : "REJECT", why);
+  sidRunning = sidArmed = false;
+  if (sidRequests) xQueueReset(sidRequests);
+  xQueueReset(commands);
+  x.startPending = x.stopPending = false;
+  x.blocked = true;
+  x.pwmCommand = 0;
+  sidBusy.store(false);
+}
+
 
 // ============================================================================
 // 02. HARDWARE GPTIMER
@@ -491,6 +522,7 @@ void controlInit(ControlCtx &x) {
 static void handleTimerTimeout(ControlCtx &x) {
   Controller &c = *x.c;
 
+  sidEnd(x, "TIMER_TIMEOUT");
   ++x.timerTimeouts;
   ++x.timingFaults;
 
@@ -863,6 +895,7 @@ void controlStep(ControlCtx &x) {
   // --------------------------------------------------------------------------
 
   if (xSemaphoreTake(flashLock, 0) != pdTRUE) {
+    sidEnd(x, "FLASH_LOCK");
     resetTimingStability(x);
 
     x.startPending = false;
@@ -873,6 +906,7 @@ void controlStep(ControlCtx &x) {
   }
 
   if (recoverAfterFlash(x)) {
+    sidEnd(x, "FLASH_RECOVERY");
     xSemaphoreGive(flashLock);
     return;
   }
@@ -895,11 +929,16 @@ void controlStep(ControlCtx &x) {
     }
   }
 
+  const bool sidCycle = sidBusy.load();
+  if (sidCycle && (stopRaw || serialStop)) sidEnd(x, "STOP");
   const Page before = c.d.page;
 
   char cmd = processButtons(
       x, startRaw, stopRaw, serialStop, ms
   );
+  if (sidCycle || sidBusy.load()) {
+    cmd = 0; x.startPending = x.stopPending = false; xQueueReset(commands);
+  }
 
   // --------------------------------------------------------------------------
   // ADC CONTINUOUS DMA
@@ -1217,6 +1256,67 @@ void controlStep(ControlCtx &x) {
 
   x.pwmCommand = 0;
 
+  // Isolated one-shot acquisition. Never enters BALANCING/SWINGING.
+  // All motor commands go through existing motorDrive() and final deadline checks.
+  bool sidOwnsOutput = sidCycle || sidBusy.load();
+  if (sidOwnsOutput) {
+    if (sidBusy.load() && !sidArmed && !sidRunning) {
+      SidRequest req = {};
+      if (sidRequests && xQueueReceive(sidRequests, &req, 0) == pdTRUE) {
+        sidReq = req;
+        const bool safe = c.d.page == LIVE && c.d.menu == MODE_BAL &&
+            !c.motorActive(ms) && !getMotorOutput().enabled &&
+            c.d.calibrated && c.d.trackOK && c.d.referenced && c.d.span > 0 &&
+            !c.hardwareReason(s,true) && c.d.thetaOK && c.d.rawOK &&
+            sidHang(c.d.theta) && sidHang(c.d.rawTheta) &&
+            fabsf(c.d.pos * TRACK_MM / 200.0f) <= 10.0f &&
+            fabsf(c.d.vel * TRACK_MM / 200.0f) <= 15.0f &&
+            fabsf(c.d.omega) <= 10.0f && !startRaw && !stopHeld &&
+            int32_t(ms - req.sent) <= 250 && !deadlineMissed;
+        if (!safe) { if (c.motionPage()) c.stop(); sidEnd(x,"PRECONDITION"); }
+        else { sidArmed = true; sidArmedAt = ms; sidEmit(x,"ARMED","HOLD_START"); }
+      }
+    }
+    if (sidBusy.load() && (sidArmed || sidRunning)) {
+      const char *fault = nullptr;
+      const float pmm = c.d.pos * TRACK_MM / 200.0f;
+      const float vmm = c.d.vel * TRACK_MM / 200.0f;
+      if (stopHeld) fault = "STOP";
+      else if (deadlineMissed || c.hardwareReason(s,true)) fault = "HARDWARE_TIMING";
+      else if (int32_t(ms - sidLease.load()) > 150) fault = "HOST_TIMEOUT";
+      else if (c.d.page != LIVE || c.d.menu != MODE_BAL || !c.d.referenced ||
+               !c.d.trackOK || !c.d.thetaOK || !c.d.rawOK ||
+               !sidHang(c.d.theta) || !sidHang(c.d.rawTheta)) fault = "STATE_OR_ANGLE";
+      else if (!sidTravel(pmm,vmm)) fault = "TRAVEL_OR_SPEED";
+      else if (!sidRunning && (fabsf(pmm)>10.0f || fabsf(vmm)>15.0f || fabsf(c.d.omega)>10.0f)) fault = "NOT_STILL";
+      else if (!sidRunning && uint32_t(ms-sidArmedAt)>5000u) fault = "ARM_TIMEOUT";
+      else if (sidRunning && (!startRaw || digitalRead(BTN_START)!=LOW)) fault = "START_RELEASED";
+      else if (sidRunning && uint32_t(ms-sidStarted)>=sidReq.duration) fault = "COMPLETE";
+      if (fault) sidEnd(x,fault);
+      else {
+        if (!sidRunning && startRaw && digitalRead(BTN_START)==LOW) {
+          sidRunning = true; sidArmed = false; sidStarted = ms;
+          sidStartCount = s.count; sidMoved = false; sidEmit(x,"BEGIN",sidReq.tog?"TOG":"STEP");
+        }
+        if (sidRunning) {
+          const uint32_t age = ms - sidStarted;
+          if (abs(s.count-sidStartCount)>=3) sidMoved=true;
+          // Short diagnostic stall guard. Tog has intentional rapid reversals.
+          if (!sidReq.tog && abs(sidReq.pwm)>=250 && age>=120u && !sidMoved) sidEnd(x,"NO_ENCODER_PROGRESS");
+          else {
+            x.pwmCommand = sidReq.tog ? sidTog(age) : sidReq.pwm;
+            if (digitalRead(BTN_STOP)==LOW || digitalRead(BTN_START)!=LOW ||
+                !motorDrive(x.pwmCommand)) sidEnd(x,"OUTPUT_OR_BUTTON");
+          }
+        } else motorCoast();
+      }
+    } else motorCoast();
+    if (!sidBusy.load()) motorCoast();
+    c.d.rawPWM = x.pwmCommand;
+    c.d.exc = 0;
+    c.d.ready = false;
+    c.d.status = sidRunning ? "SYSID RUN" : sidArmed ? "SYSID ARMED" : "SYSID MOTOR OFF";
+  } else {
   bool active = c.motorActive(ms);
 
   if (!active) {
@@ -1246,6 +1346,8 @@ void controlStep(ControlCtx &x) {
     }
   }
 
+  } // normal motor output
+
   // --------------------------------------------------------------------------
   // CHECK DEADLINE AFTER OUTPUT
   // --------------------------------------------------------------------------
@@ -1256,6 +1358,7 @@ void controlStep(ControlCtx &x) {
       getTimerSnapshot().sequence != trigger.sequence;
 
   if (lateAfterOutput && !deadlineMissed) {
+    sidEnd(x,"OUTPUT_DEADLINE");
     ++x.overruns;
 
     resetTimingStability(x);
@@ -1315,6 +1418,7 @@ void controlStep(ControlCtx &x) {
        >= CONTROL_DEADLINE_US ||
        getTimerSnapshot().sequence != trigger.sequence)) {
 
+    sidEnd(x,"TELEMETRY_DEADLINE");
     ++x.overruns;
 
     resetTimingStability(x);
@@ -1431,6 +1535,7 @@ static bool beginIdleWrite(
   Data d = {};
 
   bool ok =
+      !sidBusy.load() &&
       xQueuePeek(telemetry, &d, 0) == pdTRUE &&
       !d.motorOn &&
       (
@@ -1527,6 +1632,42 @@ void handleLine(MonitorCtx &m, char *line) {
 
     return;
   }
+
+  if (!strcmp(tok,"SID")) {
+    char *op = strtok(nullptr," \t");
+    if (!op) return;
+    if (!strcmp(op,"INFO")) {
+      Serial.println("I,SID V96 READY_PROTOCOL=1 HOLD_START=1"); return;
+    }
+    if (!strcmp(op,"KEEP")) { if (sidBusy.load()) sidLease.store(millis()); return; }
+    if (!sidRequests || !sidEvents || sidBusy.load()) {
+      Serial.println("I,SID REJECT reason=BUSY_OR_UNAVAILABLE"); return;
+    }
+    SidRequest req = {};
+    if (!strcmp(op,"STEP")) {
+      char *a=strtok(nullptr," \t"), *b=strtok(nullptr," \t"), *ae=nullptr, *be=nullptr;
+      if (!a || !b) { Serial.println("I,SID REJECT reason=ARGS"); return; }
+      long u=strtol(a,&ae,10), t=strtol(b,&be,10);
+      if (*ae || *be || strtok(nullptr," \t") || !sidStepArgs(u,t)) {
+        Serial.println("I,SID REJECT reason=RANGE"); return;
+      }
+      req.pwm=int(u); req.duration=uint32_t(t);
+    } else if (!strcmp(op,"TOG") && !strtok(nullptr," \t")) {
+      req.tog=true; req.pwm=700; req.duration=315;
+    } else { Serial.println("I,SID REJECT reason=ARGS"); return; }
+    Data latest = {};
+    if (xQueuePeek(telemetry,&latest,0)!=pdTRUE || latest.page!=LIVE || latest.menu!=MODE_BAL || latest.motorOn || !latest.referenced || !latest.trackOK) {
+      Serial.println("I,SID REJECT reason=NOT_IDLE_REFERENCED_BAL"); return;
+    }
+    req.sent=millis(); sidLease.store(req.sent);
+    // Queue first, publish busy next; Core 1 checks both on its next tick.
+    if (xQueueSend(sidRequests,&req,0)!=pdTRUE) {
+      Serial.println("I,SID REJECT reason=QUEUE"); return;
+    }
+    sidBusy.store(true);
+    Serial.println("I,SID QUEUED"); return;
+  }
+  if (sidBusy.load()) { Serial.println("I,SID BUSY - STOP FIRST"); return; }
 
   // START / NEXT.
 
@@ -1978,6 +2119,8 @@ static void printPerformance(const Data &d) {
 // ============================================================================
 
 void monitorInit(MonitorCtx &m) {
+  sidRequests = xQueueCreate(1,sizeof(SidRequest));
+  sidEvents = xQueueCreate(16,sizeof(SidEvent));
   paramGuard = xSemaphoreCreateMutex();
 
   if (!paramGuard) {
@@ -2303,6 +2446,10 @@ void monitorStep(MonitorCtx &m) {
   // --------------------------------------------------------------------------
 
   readSerialCommands(m, ms);
+  SidEvent se = {};
+  for (int i=0; sidEvents && i<4 && xQueueReceive(sidEvents,&se,0)==pdTRUE; ++i) {
+    Serial.printf("I,SID %s seq=%lu us=%lu pwm=%d duration_ms=%lu reason=%s\n", se.kind,(unsigned long)se.seq,(unsigned long)se.us,se.pwm,(unsigned long)se.duration,se.why);
+  }
 
   drainTelemetry();
 
