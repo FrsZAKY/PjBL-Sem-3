@@ -1974,10 +1974,16 @@ bool Controller::swingRecover(
       !d.referenced)
     return false;
 
-  if (d.page == BALANCING)
+  if (d.page == BALANCING) {
     keepGoodTrim();
+    swAttemptMs = s.ms;
+  }
 
-  ++d.swAttempts;
+  const bool retryNoCapture = strcmp(why, "SWING NO CAPTURE") == 0;
+
+  // Telemetry counter only; no retry quota.
+  if (d.swAttempts < UINT16_MAX)
+    ++d.swAttempts;
 
   d.swRetryWhy = why;
 
@@ -2012,11 +2018,12 @@ bool Controller::swingRecover(
   // Jika cart dekat tengah dan masih berayun,
   // langsung lanjut pompa energi.
 
-  if (est.tracking &&
+  if (!retryNoCapture && est.tracking &&
       fabsf(d.pos) <= SW_CAPTURE_POS + 5.0f &&
       fabsf(d.vel) <= 60.0f) {
 
     d.swPhase = SW_PUMP;
+    swAttemptMs = s.ms;  // New attempt after immediate legacy recovery.
 
     swReachedTop = false;
 
@@ -2032,6 +2039,9 @@ bool Controller::swingRecover(
     d.swPhase = SW_REC;
 
     recStartMs = s.ms;
+    recMoveElapsedMs = 0;
+    recLastTickMs = s.ms;
+    recDriving = false;
 
     recArrived = false;
     recQuiet = false;
@@ -2073,11 +2083,21 @@ void Controller::recoverTick(const Sample &s) {
   }
 
   uint32_t el = s.ms - recStartMs;
+  const bool retryNoCapture = d.swRetryWhy &&
+      strcmp(d.swRetryWhy, "SWING NO CAPTURE") == 0;
 
-  if (el >= SW_REC_TIMEOUT_MS) {
-
+  // Waiting with zero PWM for the pole to settle is not a failed move.
+  // Keep the original timeout for legacy recovery, and an accumulated
+  // powered-motion timeout for the new no-capture recovery.
+  if (retryNoCapture) {
+    if (recDriving)
+      recMoveElapsedMs += uint32_t(s.ms - recLastTickMs);
+    recLastTickMs = s.ms;
+    recDriving = false;
+  }
+  if ((!retryNoCapture && el >= SW_REC_TIMEOUT_MS) ||
+      (retryNoCapture && recMoveElapsedMs >= SW_REC_TIMEOUT_MS)) {
     fail("SWING PULIH GAGAL");
-
     return;
   }
 
@@ -2085,11 +2105,34 @@ void Controller::recoverTick(const Sample &s) {
   d.rawPWM = 0;
   precisePwm = 0;
   preciseValid = false;
+  // New retry only: abort if the cart approaches the existing hard edge.
+  // Original limit/overspeed recovery is left untouched.
+  if (retryNoCapture) {
+    if (!isfinite(d.pos) || !isfinite(d.vel) ||
+        fabsf(d.pos) >= EDGE_HARD_PCT || edgeRisk(P.swLimitPct)) {
+      fail("SWING RETRY EDGE");
+      return;
+    }
+  }
 
   if (el < SW_REC_BRAKE_MS) {
 
     d.status = "PULIH: REM";
 
+    return;
+  }
+
+  // A watchdog retry must not kick a still-rotating pendulum.
+  const bool poleQuiet = est.tracking && est.rawOK &&
+      isfinite(est.theta) && isfinite(est.raw) && isfinite(est.omega) &&
+      fabsf(est.theta) >= 150.0f && fabsf(est.raw) >= 150.0f &&
+      fabsf(est.omega) <= START_OMEGA;
+
+  if (retryNoCapture && !recArrived && !poleQuiet) {
+    recQuiet = false;
+    stallTracking = false;
+    recDir = 0;
+    d.status = "PULIH: TUNGGU BATANG";
     return;
   }
 
@@ -2125,11 +2168,49 @@ void Controller::recoverTick(const Sample &s) {
       ));
 
       d.status = "PULIH: KE TENGAH";
+      if (retryNoCapture)
+        recDriving = true;
 
       stallCheck(s, "SWING MOTOR STALL");
 
       return;
     }
+  }
+
+  // Only the new no-capture recovery requires BOTH axes quiet at center.
+  // Existing limit/overspeed recovery below remains unchanged.
+  if (retryNoCapture) {
+    if (fabsf(d.pos) > SW_REC_TOL_PCT) {
+      recArrived = false;
+      recDir = 0;
+      recQuiet = false;
+      d.status = "PULIH: KE TENGAH";
+      return;
+    }
+    d.status = "PULIH: TUNGGU BATANG";
+    if (!poleQuiet || fabsf(d.vel) > START_VEL_PCT) {
+      recQuiet = false;
+      stallTracking = false;
+      return;
+    }
+    if (!recQuiet) {
+      recQuiet = true;
+      recQuietSince = s.ms;
+    }
+    if (uint32_t(s.ms - recQuietSince) < 300u)
+      return;
+
+    d.swPhase = SW_KICK;
+    swPhaseMs = s.ms;
+    swAttemptMs = s.ms;
+    swReachedTop = false;
+    eHold = -1.0f;
+    d.swMaxE = -1.0f;
+    lastSwingU = 0;
+    fricLP = 0;
+    stallTracking = false;
+    d.status = "SWING KICK ULANG";
+    return;
   }
 
   d.status = "PULIH: TUNGGU DIAM";
@@ -2171,6 +2252,7 @@ void Controller::recoverTick(const Sample &s) {
     d.swPhase = swingingNow ? SW_PUMP : SW_KICK;
 
     swPhaseMs = s.ms;
+    swAttemptMs = s.ms;  // Do not count time spent in legacy recovery.
 
     swReachedTop = false;
 
@@ -2403,6 +2485,7 @@ void Controller::startSwing(const Sample &s) {
 
   swStartMs = s.ms;
   swPhaseMs = s.ms;
+  swAttemptMs = s.ms;
 
   d.swPhase = SW_KICK;
 
@@ -2589,6 +2672,20 @@ void Controller::swingTick(const Sample &s) {
 
     balanceTick(s);
 
+    return;
+  }
+
+  // New watchdog: allow the original capture test first. This timer is
+  // independent of swPhaseMs, which can reset on blind-sector transitions.
+  if (uint32_t(s.ms - swAttemptMs) >= 8000u) {
+    // No attempt limit for ordinary missed capture. STOP and faults
+    // remain latched in the original non-motion state.
+    if (!swingRecover(s, "SWING NO CAPTURE")) {
+      fail("SWING RETRY FAILED");
+      return;
+    }
+    // Force the existing SW_REC path (no immediate energy pumping).
+    recoverTick(s);
     return;
   }
 

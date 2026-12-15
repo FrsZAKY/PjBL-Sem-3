@@ -114,7 +114,7 @@ constexpr float DEF_FRIC_HZ = 15.0f;
 // Koefisien filter dihitung berdasarkan dt aktual.
 
 constexpr float DEF_ANGLE_HZ = 30.0f;
-constexpr float DEF_OMEGA_HZ = 15.0f;
+constexpr float DEF_OMEGA_HZ = 10.0f;
 constexpr float DEF_VEL_HZ = 8.0f;
 
 // ============================================================================

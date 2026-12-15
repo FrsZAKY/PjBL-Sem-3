@@ -234,6 +234,9 @@ public:
 
   uint32_t swStartMs = 0;
 
+  // Swing-only watchdog; not part of Params or NVS.
+  uint32_t swAttemptMs = 0;
+
   uint32_t swPhaseMs = 0;
 
   uint32_t blindSince = 0;
@@ -258,6 +261,11 @@ public:
   // ==========================================================================
 
   uint32_t recStartMs = 0;
+
+  // No-capture retry: timeout counts only commanded centering motion.
+  uint32_t recMoveElapsedMs = 0;
+  uint32_t recLastTickMs = 0;
+  bool recDriving = false;
 
   uint32_t recArriveMs = 0;
 
