@@ -54,15 +54,15 @@ constexpr float DT_MAX = 0.020f;
 
 // Inner loop: angle PID.
 
-constexpr float DEF_KP = 210.0f;
+constexpr float DEF_KP = 300.0f;
 constexpr float DEF_KI = 0.0f;
-constexpr float DEF_KD = 5.0f;
+constexpr float DEF_KD = 25.0f;
 
 // Outer loop: cart position control.
 
-constexpr float DEF_POS_KP = 0.050f;
-constexpr float DEF_POS_KD = 0.025f;
-constexpr float DEF_POS_KI = 0.012f;
+constexpr float DEF_POS_KP = 0.0325f;
+constexpr float DEF_POS_KD = 0.045f;
+constexpr float DEF_POS_KI = 0.0f;
 
 constexpr float DEF_POS_MAX_TILT = 4.5f;
 constexpr float DEF_POS_TILT_RATE = 25.0f;

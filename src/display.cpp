@@ -102,6 +102,24 @@ static_assert(
 // 04. DISPLAY HELPERS
 // ============================================================================
 
+// Display convention only: 0 deg = hanging, 180 deg = upright.
+// Internal control, calibration, safety and telemetry remain unchanged.
+static float angleDept(float theta) {
+  if (!isfinite(theta)) return theta;
+  float a = fmodf(theta + 180.0f, 360.0f);
+  if (a < 0.0f) a += 360.0f;
+  // Prevent 359.99 deg from being printed as 360.0 deg.
+  a = roundf(a * 10.0f) / 10.0f;
+  return a >= 360.0f ? 0.0f : a;
+}
+
+static const char *angleStatusDept(const char *message) {
+  if (!message) return "-";
+  if (strcmp(message, "ANGLE NOT ZERO") == 0)
+    return "ANGLE NOT 180";
+  return message;
+}
+
 static void drawHeader(const char *title) {
 
   oled.setFont(u8g2_font_5x7_tf);
@@ -525,14 +543,14 @@ static void drawCalibration(
   static const char *targets[] = {
 
     "",
-    "0 deg / TEGAK",
-    "+30 deg / KANAN",
-    "-30 deg / KIRI",
-    "+60 deg / KANAN",
-    "-60 deg / KIRI",
-    "-90 deg / KIRI",
-    "+90 deg / KANAN",
-    "180 deg / BAWAH"
+    "180 deg / TEGAK",
+    "210 deg / KANAN",
+    "150 deg / KIRI",
+    "240 deg / KANAN",
+    "120 deg / KIRI",
+    "90 deg / KIRI",
+    "270 deg / KANAN",
+    "0 deg / BAWAH"
   };
 
   char b[64];
@@ -604,7 +622,7 @@ static void drawCalibration(
         b,
         sizeof(b),
 
-        "ADC0:%ld d:%+ld",
+        "ADCUP:%ld d:%+ld",
 
         long(d.draft.adc[0]),
 
@@ -1399,9 +1417,9 @@ static void drawSwing(
           b,
           sizeof(b),
 
-          "A:%+.1f W:%+.0f",
+          "A:%.1f W:%+.0f",
 
-          double(d.theta),
+          double(angleDept(d.theta)),
 
           double(d.omega)
       );
@@ -1544,9 +1562,7 @@ static void drawSwing(
       sizeof(b),
       "%.24s",
 
-      message
-      ? message
-      : "-"
+      angleStatusDept(message)
   );
 
   oled.drawStr(0, 51, b);
@@ -1615,16 +1631,16 @@ static void drawBalanceSensors(
         a,
         sizeof(a),
 
-        "A:%+.1fdeg",
+        "A:%.1fdeg",
 
-        double(
+        double(angleDept(
 
             running || !d.rawOK
 
             ? d.theta
 
             : d.rawTheta
-        )
+        ))
     );
 
   } else {
@@ -1895,7 +1911,7 @@ static void drawBalance(
 
           d.pwm,
 
-          double(d.angleTarget)
+          double(angleDept(d.angleTarget))
       );
     }
 
@@ -1992,9 +2008,7 @@ static void drawBalance(
         sizeof(b),
         "%.24s",
 
-        message
-        ? message
-        : "-"
+        angleStatusDept(message)
     );
 
   } else if (
@@ -2009,9 +2023,7 @@ static void drawBalance(
         sizeof(b),
         "%.24s",
 
-        d.status
-        ? d.status
-        : "-"
+        angleStatusDept(d.status)
     );
 
   } else {
@@ -2023,9 +2035,7 @@ static void drawBalance(
 
         "WAIT: %.18s",
 
-        d.reason
-        ? d.reason
-        : "-"
+        angleStatusDept(d.reason)
     );
   }
 
