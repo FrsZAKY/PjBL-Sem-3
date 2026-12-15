@@ -236,6 +236,16 @@ public:
 
   // Swing-only watchdog; not part of Params or NVS.
   uint32_t swAttemptMs = 0;
+  uint8_t swAutoRetryCount = 0;
+
+  // Active Swing Recovery only; not part of Params/NVS or telemetry schema.
+  bool swRotationValid = false;
+  uint32_t swRotationLastMs = 0;
+  float swRotationLast = 0.0f;
+  float swRotationNet = 0.0f;
+  void resetSwingRotations();
+  bool swingThreeRotations(const Sample &s);
+  void activeRecoverTick(const Sample &s);
 
   uint32_t swPhaseMs = 0;
 
@@ -261,11 +271,6 @@ public:
   // ==========================================================================
 
   uint32_t recStartMs = 0;
-
-  // No-capture retry: timeout counts only commanded centering motion.
-  uint32_t recMoveElapsedMs = 0;
-  uint32_t recLastTickMs = 0;
-  bool recDriving = false;
 
   uint32_t recArriveMs = 0;
 
