@@ -114,7 +114,7 @@ constexpr float DEF_FRIC_HZ = 15.0f;
 // Koefisien filter dihitung berdasarkan dt aktual.
 
 constexpr float DEF_ANGLE_HZ = 30.0f;
-constexpr float DEF_OMEGA_HZ = 10.0f;
+constexpr float DEF_OMEGA_HZ = 15.0f;
 constexpr float DEF_VEL_HZ = 8.0f;
 
 // ============================================================================
@@ -264,11 +264,17 @@ constexpr float HOME_WRONG_PCT = 2.0f;
 // ============================================================================
 
 constexpr float START_ANGLE = 4.0f;
-constexpr float ANGLE_LIMIT = 40.0f;
+constexpr float ANGLE_LIMIT = 25.0f;
 
 constexpr float EDGE_MARGIN = 0.10f;
 
+// Balance travel protection, measured from calibrated track center.
+constexpr float BALANCE_LIMIT_MM = 170.0f;
 constexpr float BALANCE_LIMIT_PCT =
+    200.0f * BALANCE_LIMIT_MM / TRACK_MM;
+
+// Preserve the existing Swing Up travel envelope (not the Balance limit).
+constexpr float SW_LEGACY_LIMIT_PCT =
     100.0f * (1.0f - 2.0f * EDGE_MARGIN);
 
 constexpr float EDGE_STOP_S = 0.07f;
@@ -521,7 +527,7 @@ static_assert(
 
 static_assert(
     DEF_SW_SOFT_PCT < DEF_SW_LIMIT_PCT &&
-    DEF_SW_LIMIT_PCT <= BALANCE_LIMIT_PCT &&
+    DEF_SW_LIMIT_PCT <= SW_LEGACY_LIMIT_PCT &&
     SW_CAPTURE_POS < DEF_SW_LIMIT_PCT,
     "Swing limit invalid"
 );

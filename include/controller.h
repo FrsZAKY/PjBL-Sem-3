@@ -234,9 +234,8 @@ public:
 
   uint32_t swStartMs = 0;
 
-  // Swing-only watchdog; not part of Params or NVS.
-  uint32_t swAttemptMs = 0;
-  uint8_t swAutoRetryCount = 0;
+  // Recovery-only PWM slew state; Params/NVS unchanged.
+  float recPWM = 0.0f;
 
   // Active Swing Recovery only; not part of Params/NVS or telemetry schema.
   bool swRotationValid = false;
@@ -692,8 +691,8 @@ public:
   // - Tunggu cart stabil
   // - Lanjutkan Swing
   //
-  // Tidak ada batas jumlah retry
-  // tambahan seperti V9 sebelumnya.
+  // Recovery normal: tiga putaran terkonfirmasi, redam dan kick ulang.
+  // Tidak ada batas jumlah retry; watchdog sesi tetap membatasi waktu aktif.
   //
   // Proteksi hardware, batas lintasan,
   // timeout recovery, dan STOP

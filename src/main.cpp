@@ -3,6 +3,7 @@
 #include "types.h"
 #include "motor.h"
 #include "tasks.h"
+#include "status_led.h"
 
 #include <Arduino.h>
 
@@ -46,6 +47,7 @@
 static void startupFail(const char *reason) {
 
   digitalWrite(EN, LOW);
+  statusLedStartupFault();
 
   Serial.printf(
       "I,STARTUP FAIL: %s - MOTOR OFF\n",
@@ -648,6 +650,7 @@ void setup() {
   // Step 1: Motor safety and GPIO.
 
   setupGPIO();
+  statusLedBegin();
 
   // Step 2: Serial initialization.
 
@@ -717,8 +720,7 @@ void setup() {
 
 void loop() {
 
-  // Semua pekerjaan utama ditangani
-  // oleh kedua task FreeRTOS.
-
-  vTaskDelay(pdMS_TO_TICKS(1000));
+  // Only the status indicator runs here. PID/GPTimer stays unchanged.
+  statusLedUpdate(millis());
+  vTaskDelay(pdMS_TO_TICKS(5));
 }

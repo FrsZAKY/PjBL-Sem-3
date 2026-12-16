@@ -1976,14 +1976,14 @@ bool Controller::swingRecover(
 
   if (d.page == BALANCING) {
     keepGoodTrim();
-    swAttemptMs = s.ms;
+    swStartMs = s.ms;  // Fresh session if returning from Balance.
   }
 
-  const bool retryNoCapture = strcmp(why, "SWING NO CAPTURE") == 0 ||
-      strcmp(why, "SWING 3 ROTATIONS") == 0;
+  const bool retryNoCapture = strcmp(why, "SWING 3 ROTATIONS") == 0;
+  recPWM = 0.0f;
   resetSwingRotations();
 
-  ++d.swAttempts;
+  if (d.swAttempts < UINT16_MAX) ++d.swAttempts;
 
   d.swRetryWhy = why;
 
@@ -2014,41 +2014,16 @@ bool Controller::swingRecover(
 
   swPhaseMs = s.ms;
 
-  // ORIGINAL V8:
-  // Jika cart dekat tengah dan masih berayun,
-  // langsung lanjut pompa energi.
-
-  if (!retryNoCapture && est.tracking &&
-      fabsf(d.pos) <= SW_CAPTURE_POS + 5.0f &&
-      fabsf(d.vel) <= 60.0f) {
-
-    d.swPhase = SW_PUMP;
-    swAttemptMs = s.ms;  // New attempt after immediate legacy recovery.
-
-    swReachedTop = false;
-
-    eHold = -1.0f;
-
-    d.status = "SWING ULANG";
-
-  } else {
-
-    // Jika jauh dari tengah,
-    // rem lalu kembali menuju tengah.
-
-    d.swPhase = SW_REC;
-
-    recStartMs = s.ms;
-
-    recArrived = false;
-    recQuiet = false;
-
-    recDir = 0;
-
-    recBestDistance = fabsf(d.pos);
-
-    d.status = "PULIH: REM";
-  }
+  // All recovery paths remain in SWINGING. Only normal three-turn recovery
+  // may enter damping directly; safety edge recovery brakes/recenters first.
+  d.swPhase = SW_REC;
+  recStartMs = s.ms;
+  recArriveMs = s.ms;
+  recArrived = retryNoCapture;
+  recQuiet = false;
+  recDir = 0;
+  recBestDistance = fabsf(d.pos);
+  d.status = retryNoCapture ? "PULIH: REDAM AKTIF" : "PULIH: REM";
 
   return true;
 }
@@ -2091,54 +2066,50 @@ bool Controller::swingThreeRotations(const Sample &s) {
 }
 
 void Controller::activeRecoverTick(const Sample &s) {
-  // Called only by recoverTick AFTER original hardware and timeout guards.
+  // Recovery-specific gains only. Nominal Swing pump, PID and NVS unchanged.
+  // theta=0 upright. For ideal cart-pole dE/dt=-omega*cos(theta)*a/g.
+  // PWM is only an acceleration proxy; hardware tuning is still necessary.
   constexpr float REC_PWM_MAX = 350.0f;
-  constexpr float REC_DAMP = 1.5f; // logical PWM / (deg/s), experimental
-  constexpr float REC_CENTER_KP = 12.0f; // PWM / percent of half track
-  constexpr float REC_CENTER_KD = 1.2f; // PWM / (%/s)
-  constexpr float REC_POS_TOL = 200.0f * 10.0f / TRACK_MM;
+  constexpr float REC_DAMP = 0.65f; // PWM/(deg/s), reduced from 1.5
+  constexpr float REC_CENTER_KP = 8.0f;
+  constexpr float REC_CENTER_KD = 1.2f;
+  constexpr float REC_PWM_SLEW = 900.0f; // PWM/s: 1.8 PWM/tick at 2 ms
+  constexpr float REC_POS_TOL = 200.0f * 20.0f / TRACK_MM;
   constexpr float REC_DOWN_TOL = 10.0f;
-  constexpr float REC_OMEGA_TOL = 10.0f;
+  constexpr float REC_OMEGA_TOL = 15.0f;
   constexpr float REC_VEL_TOL = 3.0f;
-  constexpr uint32_t REC_HOLD_MS = 300u;
-
+  constexpr uint32_t REC_HOLD_MS = 500u;
   if (!isfinite(d.pos) || !isfinite(d.vel) || !isfinite(edgeRawVel) ||
       fabsf(d.pos) >= P.swLimitPct || edgeRisk(P.swLimitPct)) {
     fail("SWING ACTIVE EDGE");
     return;
   }
-  // Blind zone / rejected ADC: do not apply a phase-sensitive motor command.
-  if (!est.tracking || !est.rawOK || est.miss != 0 ||
-      !isfinite(est.theta) || !isfinite(est.raw) || !isfinite(est.omega)) {
-    recQuiet = false;
-    fricLP = 0;
-    stallTracking = false;
-    d.status = "PULIH: SENSOR";
-    return;
-  }
-  if (fabsf(est.omega) > SW_MAX_DPS) {
+  const bool angleValid = est.tracking && est.rawOK && est.miss == 0 &&
+      isfinite(est.theta) && isfinite(est.raw) && isfinite(est.omega);
+  if (est.tracking && (!isfinite(est.omega) || fabsf(est.omega) > SW_MAX_DPS)) {
     fail("SWING ACTIVE OVERSPEED");
     return;
   }
-  const bool settled =
+  const bool cartQuiet = fabsf(d.pos) <= REC_POS_TOL &&
+      fabsf(d.vel) <= REC_VEL_TOL && fabsf(edgeRawVel) <= 15.0f;
+  const bool downQuiet = angleValid &&
       fabsf(wrapAngle(est.theta - 180.0f)) <= REC_DOWN_TOL &&
       fabsf(wrapAngle(est.raw - 180.0f)) <= REC_DOWN_TOL &&
-      fabsf(est.omega) <= REC_OMEGA_TOL &&
-      fabsf(d.pos) <= REC_POS_TOL && fabsf(d.vel) <= REC_VEL_TOL;
-  if (settled) {
-    // Only after active damping reaches target: verify quiet before kicking.
+      fabsf(est.omega) <= REC_OMEGA_TOL;
+  if (cartQuiet && downQuiet) {
+    // Verify actual pendulum AND cart stability with zero PWM. Never kick
+    // merely because a timer has expired. Invalid ADC resets the hold.
     d.status = "PULIH: BAWAH OK";
+    recPWM = 0.0f;
     fricLP = 0;
     stallTracking = false;
     if (!recQuiet) {
       recQuiet = true;
       recQuietSince = s.ms;
     }
-    if (uint32_t(s.ms - recQuietSince) < REC_HOLD_MS)
-      return;
+    if (uint32_t(s.ms - recQuietSince) < REC_HOLD_MS) return;
     d.swPhase = SW_KICK;
     swPhaseMs = s.ms;
-    swAttemptMs = s.ms;
     swReachedTop = false;
     eHold = -1.0f;
     d.swMaxE = -1.0f;
@@ -2149,36 +2120,50 @@ void Controller::activeRecoverTick(const Sample &s) {
     return;
   }
   recQuiet = false;
-  // theta=0 upright, positive theta toward +x. Ideal cart-pole:
-  // dE/dt = -omega(rad/s)*cos(theta)*cart_acceleration/g.
-  // Positive command follows +x in original controller. This is a bounded
-  // acceleration proxy, NOT guaranteed damping for the real motor dynamics.
   const float pPred = d.pos + d.vel * 0.15f;
   const float soft = P.swSoftPct;
   const float hardSoft = P.swLimitPct - 5.0f;
   const float authority = fclamp((hardSoft - fabsf(pPred)) /
       fmaxf(hardSoft - soft, 1.0f), 0.0f, 1.0f);
-  const float center = fclamp(-REC_CENTER_KP * d.pos - REC_CENTER_KD * d.vel,
-                              -200.0f, 200.0f);
-  const float damping = REC_DAMP * est.omega * cosf(est.theta * DEG2RAD);
   const float cap = fminf(REC_PWM_MAX, P.swPwmMax);
+  // Do not chase the exact center while already inside the tolerance.
+  float center = -REC_CENTER_KD * d.vel;
+  if (fabsf(d.pos) > REC_POS_TOL) {
+    center += -REC_CENTER_KP * d.pos;
+    // Small centering command can be below actual motor breakaway.
+    // Use a limited inward command only if outside tolerance and nearly still.
+    if (fabsf(d.vel) <= REC_VEL_TOL && fabsf(center) < 250.0f)
+      center = d.pos > 0.0f ? -250.0f : 250.0f;
+  }
+  center = fclamp(center, -cap, cap);
+  // Blind sector: zero motor command; never reuse stale angular phase.
+  if (!angleValid) {
+    recPWM = 0.0f;
+    fricLP = 0;
+    stallTracking = false;
+    d.status = "PULIH: SENSOR";
+    return;
+  }
+  const float damping = REC_DAMP * est.omega * cosf(est.theta * DEG2RAD);
   float u = center + authority * fclamp(damping, -cap, cap);
-  if (u * pPred > 0.0f && fabsf(pPred) > soft)
-    u *= authority;
+  if (u * pPred > 0.0f && fabsf(pPred) > soft) u *= authority;
   d.rawPWM = u;
-  float out = fclamp(frictionComp(u, s.dt), -cap, cap);
-  if (!isfinite(out)) {
+  float target = fclamp(frictionComp(u, s.dt), -cap, cap);
+  if (!isfinite(target)) {
     fail("SWING ACTIVE NONFINITE");
     return;
   }
-  // Apply the existing soft-edge principle after friction compensation too.
-  if (out * pPred > 0.0f && fabsf(pPred) > soft) {
-    out *= authority;
+  // Slew applied AFTER compensation. Safety overrides slew immediately.
+  const float step = REC_PWM_SLEW * s.dt;
+  recPWM += fclamp(target - recPWM, -step, step);
+  if (recPWM * pPred > 0.0f && fabsf(pPred) > soft) {
+    recPWM *= authority;
     if (authority <= 0.0f) fricLP = 0;
   }
-  precisePwm = out;
+  recPWM = fclamp(recPWM, -cap, cap);
+  precisePwm = recPWM;
   preciseValid = true;
-  d.pwm = int(lroundf(out));
+  d.pwm = int(lroundf(recPWM));
   d.status = "PULIH: REDAM AKTIF";
   stallCheck(s, "SWING MOTOR STALL");
 }
@@ -2204,126 +2189,63 @@ void Controller::recoverTick(const Sample &s) {
     return;
   }
 
-  uint32_t el = s.ms - recStartMs;
-
-  if (el >= SW_REC_TIMEOUT_MS) {
-
-    fail("SWING PULIH GAGAL");
-
-    return;
-  }
-
+  const uint32_t el = s.ms - recStartMs;
   d.pwm = 0;
   d.rawPWM = 0;
   precisePwm = 0;
   preciseValid = false;
 
-  const bool retryNoCapture = d.swRetryWhy &&
-      (strcmp(d.swRetryWhy, "SWING NO CAPTURE") == 0 ||
-       strcmp(d.swRetryWhy, "SWING 3 ROTATIONS") == 0);
-  if (retryNoCapture) {
+  // Do not loosen the hard physical rail or existing hardware protection.
+  if (!isfinite(d.pos) || !isfinite(d.vel) || !isfinite(edgeRawVel) ||
+      fabsf(d.pos) >= EDGE_HARD_PCT) {
+    fail("SWING REC HARD EDGE");
+    return;
+  }
+  if (recArrived) {
+    if (uint32_t(s.ms - recArriveMs) >= 30000u) {
+      fail("SWING REDAM TIMEOUT");
+      return;
+    }
     activeRecoverTick(s);
     return;
   }
-
-  if (el < SW_REC_BRAKE_MS) {
-
-    d.status = "PULIH: REM";
-
+  // Existing safety recovery: allow only inward motion, after braking.
+  // Normal three-turn recovery skips this branch. Retain the legacy 8s
+  // timeout for moving away from the rail edge, not for damping.
+  if (el >= SW_REC_TIMEOUT_MS) {
+    fail("SWING PULIH GAGAL");
     return;
   }
-
-  if (!recArrived) {
-
-    if (recDir == 0)
-      recDir = d.pos > 0 ? -1 : 1;
-
-    if (fabsf(d.pos) <= SW_REC_TOL_PCT ||
-        d.pos * recDir >= 0) {
-
-      recArrived = true;
-
-      recArriveMs = s.ms;
-
-    } else {
-
-      float frac = fclamp(
-
-          (fabsf(d.pos) - HOME_SLOW_PCT) /
-          (100.0f - HOME_SLOW_PCT),
-
-          0.0f,
-
-          1.0f
-      );
-
-      d.pwm = recDir * int(lroundf(
-
-          HOME_PWM_SLOW +
-
-          (HOME_PWM_FAST - HOME_PWM_SLOW) * frac
-      ));
-
-      d.status = "PULIH: KE TENGAH";
-
-      stallCheck(s, "SWING MOTOR STALL");
-
-      return;
-    }
+  if (el < SW_REC_BRAKE_MS) {
+    d.status = "PULIH: REM";
+    return;
   }
-
-  d.status = "PULIH: TUNGGU DIAM";
-
-  if (fabsf(d.vel) <= 15.0f) {
-
-    if (!recQuiet) {
-
-      recQuiet = true;
-
-      recQuietSince = s.ms;
-    }
-
-  } else {
-
-    recQuiet = false;
-  }
-
-  bool settled =
-
-      recQuiet &&
-
-      uint32_t(s.ms - recQuietSince) >= SW_REC_QUIET_MS;
-
-  // Original V8:
-  // Setelah recovery, lanjut pompa energi
-  // atau kick sesuai keadaan pendulum.
-
-  if (settled ||
-      uint32_t(s.ms - recArriveMs) >= SW_REC_SETTLE_MAX_MS) {
-
-    bool swingingNow =
-
-        est.tracking &&
-
-        energyOf(est.theta, est.omega) >
-        -1.0f + SW_KICK_EXIT_E;
-
-    d.swPhase = swingingNow ? SW_PUMP : SW_KICK;
-
-    swPhaseMs = s.ms;
-    swAttemptMs = s.ms;  // Do not count time spent in legacy recovery.
-
-    swReachedTop = false;
-
-    eHold = -1.0f;
-
+  if (fabsf(d.pos) <= SW_REC_TOL_PCT) {
+    recArrived = true;
+    recArriveMs = s.ms;
+    recPWM = 0.0f;
     fricLP = 0;
     stallTracking = false;
-
-    d.status = swingingNow
-               ? "SWING ULANG"
-               : "SWING KICK";
+    recQuiet = false;
+    d.status = "PULIH: REDAM AKTIF";
+    return;
   }
+  // Inward centering only; slew is recovery-specific. Do not pump energy
+  // before the pendulum and cart satisfy the same stability hold above.
+  constexpr float REC_CENTER_CAP = 350.0f;
+  const float cap = fminf(REC_CENTER_CAP, P.swPwmMax);
+  const float target = d.pos > 0.0f ? -cap : cap;
+  const float step = 900.0f * s.dt;
+  if (recPWM * d.pos > 0.0f) recPWM = 0.0f;
+  recPWM += fclamp(target - recPWM, -step, step);
+  if (recPWM * d.pos > 0.0f) recPWM = 0.0f;
+  precisePwm = recPWM;
+  preciseValid = true;
+  d.pwm = int(lroundf(recPWM));
+  d.rawPWM = target;
+  d.status = "PULIH: KE TENGAH";
+  stallCheck(s, "SWING MOTOR STALL");
+
 }
 
 
@@ -2355,19 +2277,28 @@ void Controller::balanceTick(const Sample &s) {
   // ANGLE AND EDGE PROTECTION - ORIGINAL V8
   // --------------------------------------------------------------------------
 
-  if (!est.tracking) {
+  // Hard Balance limits must latch a fault even after Swing capture.
+  // Check cart position before any angle-loss recovery can change state.
+  if (d.pos <= -BALANCE_LIMIT_PCT) {
+    fail("LEFT LIMIT");
+    return;
+  }
 
-    if (!swingRecover(s, "ANGLE LOST"))
-      fail("ANGLE LOST");
-
+  if (d.pos >= BALANCE_LIMIT_PCT) {
+    fail("RIGHT LIMIT");
     return;
   }
 
   if ((est.rawOK && fabsf(est.raw) >= ANGLE_LIMIT) ||
-      fabsf(est.theta) >= ANGLE_LIMIT) {
+      (est.tracking && fabsf(est.theta) >= ANGLE_LIMIT)) {
+    fail("ANGLE LIMIT");
+    return;
+  }
 
-    if (!swingRecover(s, "ANGLE LIMIT"))
-      fail("ANGLE LIMIT");
+  if (!est.tracking) {
+
+    if (!swingRecover(s, "ANGLE LOST"))
+      fail("ANGLE LOST");
 
     return;
   }
@@ -2378,22 +2309,6 @@ void Controller::balanceTick(const Sample &s) {
     swCatching = false;
 
     d.status = "SWING UP OK";
-  }
-
-  if (d.pos <= -BALANCE_LIMIT_PCT) {
-
-    if (!swingRecover(s, "LEFT LIMIT"))
-      fail("LEFT LIMIT");
-
-    return;
-  }
-
-  if (d.pos >= BALANCE_LIMIT_PCT) {
-
-    if (!swingRecover(s, "RIGHT LIMIT"))
-      fail("RIGHT LIMIT");
-
-    return;
   }
 
   if (const char *risk = edgeRisk(BALANCE_LIMIT_PCT)) {
@@ -2544,8 +2459,7 @@ void Controller::startSwing(const Sample &s) {
 
   swStartMs = s.ms;
   swPhaseMs = s.ms;
-  swAttemptMs = s.ms;
-  swAutoRetryCount = 0;
+  recPWM = 0.0f;
   resetSwingRotations();
 
   d.swPhase = SW_KICK;
@@ -2599,6 +2513,13 @@ void Controller::swingTick(const Sample &s) {
 
     fail(why, !s.encOK || s.limitL || s.limitR);
 
+    return;
+  }
+
+  // Safety watchdog, NOT a normal recovery trigger. No arbitrary 8s
+  // retry or three-attempt limit; explicit STOP and real faults remain.
+  if (uint32_t(s.ms - swStartMs) >= 120000u) {
+    fail("SWING SESSION TIMEOUT");
     return;
   }
 
@@ -2736,20 +2657,13 @@ void Controller::swingTick(const Sample &s) {
     return;
   }
 
-  // New watchdog: allow the original capture test first. This timer is
-  // independent of swPhaseMs, which can reset on blind-sector transitions.
-  const bool threeRotations = swingThreeRotations(s);
-  if (threeRotations || uint32_t(s.ms - swAttemptMs) >= 8000u) {
-    if (swAutoRetryCount >= 3u) {
-      fail("SWING RETRY LIMIT");
-      return;
-    }
-    ++swAutoRetryCount;
-    if (!swingRecover(s, threeRotations ? "SWING 3 ROTATIONS" : "SWING NO CAPTURE")) {
+  // Only confirmed net rotation triggers normal active recovery. Edge,
+  // overspeed and hardware guards above remain higher priority.
+  if (swingThreeRotations(s)) {
+    if (!swingRecover(s, "SWING 3 ROTATIONS")) {
       fail("SWING RETRY FAILED");
       return;
     }
-    // Force the existing SW_REC path (no immediate energy pumping).
     recoverTick(s);
     return;
   }

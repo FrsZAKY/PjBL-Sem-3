@@ -1,5 +1,6 @@
 
 #include "tasks.h"
+#include "status_led.h"
 #include "controller.h"
 #include "motor.h"
 #include "display.h"
@@ -477,6 +478,7 @@ void controlInit(ControlCtx &x) {
   if (!setupADC() || !startADC()) {
     motorCoast();
 
+    statusLedStartupFault();
     x.c->d.status = "ADC INIT FAIL";
     x.c->d.reason = "MOTOR OFF";
     x.c->d.motorOn = false;
@@ -494,6 +496,7 @@ void controlInit(ControlCtx &x) {
     motorCoast();
     stopADC();
 
+    statusLedStartupFault();
     x.c->d.status = "TIMER INIT FAIL";
     x.c->d.reason = "MOTOR OFF";
     x.c->d.timerOK = false;
@@ -552,6 +555,7 @@ static void handleTimerTimeout(ControlCtx &x) {
   c.readyTracking = false;
 
   c.d.status = "TIMER TIMEOUT";
+  statusLedObserve(false, false, false, false, false, c.d.faultSeq, true);
   c.d.reason = "WAIT TIMER";
 
   c.est.reset(c.nowMs);
@@ -1443,6 +1447,26 @@ void controlStep(ControlCtx &x) {
 
   xQueueOverwrite(telemetry, &c.d);
 
+  // Status LED: observe actual state only; never alter controller or PWM.
+  // MENU STOP is normally navigation, not an emergency-stop command.
+  const bool ledStop = serialStop || lateSerialStop || cmd == 'S' ||
+      (stopHeld && (before == HOMING || before == SETTLING ||
+                    before == TRACK || before == BALANCING ||
+                    before == SWINGING || sidCycle));
+  const bool ledHoming = c.d.page == HOMING || c.d.page == SETTLING ||
+                         c.d.page == TRACK;
+  const bool ledArmed = c.d.page == LIVE &&
+      (c.d.menu == MODE_BAL || c.d.menu == MODE_SWING) &&
+      c.d.calibrated && c.d.referenced && c.d.trackOK &&
+      c.d.homeProgress >= 100.0f && fabsf(c.d.pos) <= START_POS_PCT &&
+      !c.d.motorOn;
+  const bool ledRun = c.d.page == BALANCING || c.d.page == SWINGING || sidRunning;
+  static bool ledSidWasRunning = false;
+  const bool ledStart = (cmd == 'A' && !stopHeld) ||
+                         (sidRunning && !ledSidWasRunning && !stopHeld);
+  ledSidWasRunning = sidRunning;
+  statusLedObserve(ledHoming, ledArmed, ledRun, ledStart, ledStop, c.d.faultSeq);
+
   // --------------------------------------------------------------------------
   // RELEASE MUTEX
   // --------------------------------------------------------------------------
@@ -2124,6 +2148,7 @@ void monitorInit(MonitorCtx &m) {
   paramGuard = xSemaphoreCreateMutex();
 
   if (!paramGuard) {
+    statusLedStartupFault();
     Serial.println("I,PARAM MUTEX FAIL - MOTOR OFF");
 
     for (;;)
