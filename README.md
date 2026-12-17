@@ -25,6 +25,14 @@ A self-balancing cart-pole research platform combining custom electronics, real-
 
 </div>
 
+## Meet the Team
+
+<div align="center">
+  <img width="360" alt="Group C1 team members"
+    src="https://github.com/user-attachments/assets/2087e0dd-3e44-4c3c-9a08-0553788cd2ca" />
+  <p><em>Group C1 — PjBL Semester 3, ITS</em></p>
+</div>
+
 ---
 
 ## Project overview
@@ -560,13 +568,6 @@ The project was presented at the final PjBL demonstration on 17 December 2026. D
 Developed by **Group C1**, Semester 3 Project-Based Learning, Automation Engineering Technology, Department of Electrical Automation Engineering, Vocational Faculty, Institut Teknologi Sepuluh Nopember (ITS).
 
 Repository maintainer: **[Faris Zaky (FrsZAKY)](https://github.com/FrsZAKY)**. Credit belongs to the entire C1 project team. The full contributor list can be added after the members confirm their preferred names and public profiles.
-
-### Meet the team — Group C1
-
-<div align="center">
-  <img width="360" alt="Group C1 team members" src="https://github.com/user-attachments/assets/2087e0dd-3e44-4c3c-9a08-0553788cd2ca" />
-  <p><em>Group C1 — PjBL Semester 3, ITS</em></p>
-</div>
 
 ## References and tools
 
