@@ -349,7 +349,7 @@ where angular quantities use radians in the energy calculation. From the hanging
 
 The model-based tuning workflow compares position-step response, angle response and PWM activity, then subjects promising gain sets to robustness tests. The original simulation model and the Python offline implementation are separate numerical implementations, not guaranteed to produce identical results.
 
-![Original MATLAB Simulink controller and plant model](docs/assets/simulink-model.jpg)
+![Original MATLAB Simulink controller and plant model](docs/assets/simulink-model.png)
 
 ### Robustness testing
 
