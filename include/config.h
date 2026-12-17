@@ -56,7 +56,7 @@ constexpr float DT_MAX = 0.020f;
 
 constexpr float DEF_KP = 300.0f;
 constexpr float DEF_KI = 0.0f;
-constexpr float DEF_KD = 25.0f;
+constexpr float DEF_KD = 26.0f;
 
 // Outer loop: cart position control.
 
