@@ -1,0 +1,2 @@
+# System identification
+Recovered original PID_V96_Offline package, including fit_motor.py, motor_summary.csv, offline numerical simulation, and results. See the original README.txt for historical workflow and input paths; edit paths to match your local environment. Dataset originals are in ../Dataset. Python workbench also includes SysID markers and preliminary free-swing/step analyses; these are not substitutes for the original final fitting workflow.
