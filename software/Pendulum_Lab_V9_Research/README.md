@@ -1,4 +1,4 @@
-# Pendulum Lab V9 — C1 Research Workbench
+# Pendulum Lab V9.2 — C1 Research Workbench
 PjBL Semester 3 | Teknologi Rekayasa Otomasi ITS | Firmware target: V9.6 SysID
 
 ## 1. Instalasi Ubuntu
@@ -17,7 +17,7 @@ Jika folder ekstrak berbeda, sesuaikan perintah `cd`. Alternatif environment vir
 
 ## 2. Bagian utama
 1. Dashboard: posisi, sudut, angular speed, PWM, energy, status, animasi skematik.
-2. Control Charts: angle/target, posisi, omega, PWM. 3. Sensor & Encoder: ADC, raw angle, encoder, vel.
+2. Control Charts: angle/target, posisi, omega, PWM. 3. PWM & Encoder: reconstructed HIGH/LOW waveform, duty cycle, applied PWM history, ADC, raw angle, encoder and cart speed.
 4. Demo Akhir PjBL: rubrik, analisis historis, tabel pengujian; evaluasi penguji tetap manual.
 5. System ID: fitur V8 (marker, STEP/TOG arm & ekspor) dipertahankan. Memerlukan firmware V9.6 sesuai protokol. Bukan fitur uji otomatis tanpa pengawasan.
 6. PID Lab: Parameter ESP32, Simulasi PID, Optimasi, Analisis CSV, Plant/sensor.
@@ -82,3 +82,14 @@ python3 plot_pwm_encoder.py examples/KD25_KI0.csv --duration 3 --output pwm_enco
 ```
 
 Mode demo menggunakan data sintetis, bukan bukti uji fisik. Uji hardware revisi GUI belum dilakukan pada alat aktual.
+
+
+## 11. V9.2 — PWM waveform & duty cycle (18 Desember 2026)
+
+- Tab **03 PWM & Encoder** menambahkan gelombang kotak HIGH/LOW pada bagian atas, diikuti lima grafik historis sebelumnya.
+- Frekuensi konfigurasi 20 kHz, periode 50 µs; ditampilkan empat periode (0–200 µs) dengan duty = abs(pwm)/1023 × 100%, t_HIGH = duty × periode / 100, t_LOW = periode − t_HIGH. Tanda PWM menandakan arah perintah, bukan level negatif sinyal.
+- Grafik ini merupakan **rekonstruksi ideal** dari sampel telemetri PWM terbaru, bukan pengukuran pin atau capture osiloskop. Frekuensi, fase, tegangan, dead-time, kondisi H-bridge dan timing aktual tidak diukur. Gunakan osiloskop untuk verifikasi listrik.
+- Saat telemetry terputus atau tidak segar, waveform dikosongkan (bukan menyatakan sinyal LOW). Freeze membekukan waveform dan grafik; CSV tetap merekam data asli. Mode Demo menggunakan data sintetis.
+- Semua fungsi dan format CSV sebelumnya dipertahankan; tidak ada perubahan firmware ESP32, kontrol PID, proteksi, atau data yang dikirim ke motor.
+- Bila V9.1 sudah terpasang, cukup ganti pendulum_lab.py dengan versi V9.2 (modul dan logo yang sudah ada tetap diperlukan). Jalankan python3 pendulum_lab.py --demo untuk mencoba.
+- V9.2 diperiksa melalui self-test Python dan render grafik offline. Belum diuji ulang pada ESP32 fisik.

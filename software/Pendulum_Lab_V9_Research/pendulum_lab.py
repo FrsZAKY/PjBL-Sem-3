@@ -26,6 +26,58 @@ MODES = ('Calibration', 'Balance', 'Swing Up', 'Track', 'Track Manual', 'PID Tun
 PHASES = ('NONE', 'KICK', 'PUMP', 'RECOVERY')
 TRACK_MM = 555.0
 PENDULUM_MM = 380.0
+PWM_FREQUENCY_HZ = 20_000  # V9.6 firmware configuration
+PWM_LOGICAL_MAX = 1023
+PWM_SCOPE_CYCLES = 4
+
+def pwm_waveform(pwm, cycles=PWM_SCOPE_CYCLES):
+    """Ideal active-high pulses derived from signed applied PWM, not pin samples."""
+    if not math.isfinite(pwm) or abs(pwm)>PWM_LOGICAL_MAX or cycles<1:
+        raise ValueError('Invalid applied PWM or cycle count')
+    duty=abs(pwm)/PWM_LOGICAL_MAX
+    period_us=1e6/PWM_FREQUENCY_HZ
+    high_us=duty*period_us
+    low_us=period_us-high_us
+    if duty in (0.,1.):
+        xs,ys=[0.,cycles*period_us],[int(duty),int(duty)]
+    else:
+        xs,ys=[],[]
+        for i in range(cycles):
+            start=i*period_us; edge=start+high_us; end=(i+1)*period_us
+            xs.extend((start,edge,edge,end)); ys.extend((1,1,0,0))
+    return xs,ys,duty*100,high_us,low_us
+
+def build_sensor_figure():
+    """Scope has an independent microsecond axis; long-history charts share seconds."""
+    from matplotlib.figure import Figure
+    from ui_theme import figure_style, NAVY, BLUE, GREEN, AMBER
+    fig=Figure(figsize=(8,6),dpi=100,layout='constrained')
+    grid=fig.add_gridspec(6,1,height_ratios=(1.9,1,1,1,1,1))
+    scope=fig.add_subplot(grid[0])
+    waveform,=scope.plot([],[],color=AMBER,lw=2.2,solid_capstyle='butt')
+    period=1e6/PWM_FREQUENCY_HZ
+    scope.set_xlim(0,PWM_SCOPE_CYCLES*period)
+    scope.set_xticks([n*period for n in range(PWM_SCOPE_CYCLES+1)])
+    scope.set_ylim(-.25,1.25)
+    scope.set_yticks([0,1],labels=['LOW','HIGH'])
+    scope.set_xlabel('Time within reconstructed PWM (µs)',fontsize=9,labelpad=2)
+    scope.set_title('PWM waveform • 20 kHz  /  50 µs period',loc='left',fontsize=10,pad=4)
+    scope.tick_params(axis='y',length=0)
+    axes=[]; lines={}
+    specs=(('pwm','PWM\nlogical',AMBER),('count','Encoder\ncount',NAVY),
+           ('vel_pcts','Speed\nmm/s',BLUE),('adc','ADC\nraw',GREEN),
+           ('raw_deg','Raw angle\n° (up=180)','#8864b0'))
+    for i,(key,label,color) in enumerate(specs):
+        ax=fig.add_subplot(grid[i+1],sharex=axes[0] if axes else None)
+        axes.append(ax)
+        lines[key],=ax.plot([],[],color=color,lw=1,drawstyle='steps-post' if key=='pwm' else 'default')
+        ax.set_ylabel(label,fontsize=8,rotation=0,ha='right',va='center',labelpad=10)
+        ax.tick_params(axis='x',labelbottom=i==len(specs)-1)
+    axes[0].axhline(0,color='#8797a8',lw=.65)
+    axes[-1].set_xlabel('ESP32 elapsed time (s; current segment)',fontsize=9)
+    figure_style(fig)
+    return fig,scope,waveform,axes,lines
+
 PARAMS = {'KP': (0,3000), 'KI': (0,500), 'KD': (0,100), 'PKP': (0,1),
           'PKD': (0,1), 'PKI': (0,.2), 'AHZ':(1,90), 'WHZ':(1,90), 'VHZ':(.5,50), 'FRIC':(0,400), 'FRICW':(0,500), 'FRICHZ':(.5,90)}
 # Original logos are loaded from external PNG files next to this script.
@@ -370,7 +422,7 @@ def launch(demo=False):
              font=('TkDefaultFont',11),anchor='w').pack(anchor='w',pady=(2,0))
     connection=tk.StringVar(value='DISCONNECTED')
     head_status=tk.Frame(top,bg=NAVY); head_status.pack(side='right',padx=(8,0))
-    tk.Label(head_status,text='CONTROL & INSTRUMENTATION  /  V9.1 (GUI)',bg=NAVY,fg='#b6cce5',font=('TkDefaultFont',8,'bold')).pack(anchor='e')
+    tk.Label(head_status,text='CONTROL & INSTRUMENTATION  /  V9.2 (GUI)',bg=NAVY,fg='#b6cce5',font=('TkDefaultFont',8,'bold')).pack(anchor='e')
     connection_label=tk.Label(head_status,textvariable=connection,fg='#d4e4f2',bg=NAVY,font=('TkDefaultFont',10,'bold'))
     connection_label.pack(anchor='e',pady=(5,0))
     bar=ttk.Frame(root,padding=(12,8,12,8)); bar.pack(fill='x',padx=12,pady=(12,8))
@@ -550,17 +602,46 @@ def launch(demo=False):
     figure_style(fig)
     canvas=FigureCanvasTkAgg(fig,master=graphs); canvas.get_tk_widget().pack(fill='both',expand=True)
     toolbar=NavigationToolbar2Tk(canvas,graphs,pack_toolbar=False); toolbar.update(); toolbar.pack(fill='x')
-    ttk.Label(sensors,text='Motor input vs encoder response  |  same ESP32 timestamps',style='Title.TLabel').pack(anchor='w',padx=8,pady=(5,0))
-    ttk.Label(sensors,text='Applied PWM: signed logical ±1023 (20 kHz / 11-bit output). Encoder count and cart speed are feedback, not PWM measurements.',wraplength=780,style='Muted.TLabel').pack(anchor='w',padx=8)
-    sensor_fig=Figure(figsize=(8,6),dpi=100,layout='constrained')
-    sensor_axes=sensor_fig.subplots(5,1,sharex=True); sensor_lines={}
-    sensor_specs=(('pwm','Applied PWM (logical)',AMBER),('count','Encoder (count)',NAVY),('vel_pcts','Cart speed (mm/s)',BLUE),('adc','ADC raw',GREEN),('raw_deg','Raw angle (°; up=180)','#8864b0'))
-    for ax,(key,label,color) in zip(sensor_axes,sensor_specs):
-        sensor_lines[key],=ax.plot([],[],color=color,lw=1,drawstyle='steps-post' if key=='pwm' else 'default')
-        ax.set_ylabel(label,fontsize=9); ax.grid(alpha=.22); ax.tick_params(labelsize=8)
-    sensor_axes[0].axhline(0,color='#8797a8',lw=.65)
-    sensor_axes[-1].set_xlabel('ESP32 elapsed time (s; current segment)')
-    figure_style(sensor_fig)
+    ttk.Label(sensors,text='PWM waveform & encoder feedback',style='Title.TLabel').pack(anchor='w',padx=8,pady=(5,0))
+    ttk.Label(sensors,text='Reconstructed from latest applied PWM; not a pin measurement. History uses ESP32 timestamps.',wraplength=780,style='Muted.TLabel').pack(anchor='w',padx=8)
+    scope_info=tk.StringVar(value='Duty —  |  HIGH —  |  LOW —  |  Waiting for telemetry')
+    ttk.Label(sensors,textvariable=scope_info,style='Metric.TLabel',wraplength=780).pack(anchor='w',padx=8,pady=(3,2))
+    sensor_fig,scope_ax,scope_line,sensor_axes,sensor_lines=build_sensor_figure()
+    scope_state=None
+    def update_scope(r,stale,frozen):
+        nonlocal scope_state
+        if stale or r is None or link.state!='CONNECTED':
+            state=('unavailable',)
+            if state==scope_state: return False
+            scope_state=state
+            scope_line.set_data([],[])
+            scope_info.set('Duty —  |  HIGH —  |  LOW —  |  No fresh telemetry')
+            return True
+        if frozen:
+            if scope_state and scope_state[0]=='valid':
+                scope_info.set(scope_state[2]+'  [FROZEN]')
+            else:
+                scope_info.set('Waveform frozen — unfreeze to display latest PWM')
+            return False
+        pwm=r['pwm']
+        try:
+            x,y,duty,hi,lo=pwm_waveform(pwm)
+        except ValueError:
+            scope_line.set_data([],[])
+            scope_info.set('Duty unavailable — applied PWM outside ±1023')
+            scope_state=('invalid',)
+            return True
+        direction='+' if pwm>0 else '−' if pwm<0 else 'zero'
+        source='DEMO' if link.demo else 'LIVE estimate'
+        caption=f'Duty {duty:.1f}%  |  HIGH {hi:.2f} µs  |  LOW {lo:.2f} µs  |  PWM {pwm:+d}  ({direction})  |  {source}'
+        state=('valid',pwm,caption)
+        if state==scope_state:
+            scope_info.set(caption)
+            return False
+        scope_state=state
+        scope_line.set_data(x,y)
+        scope_info.set(caption)
+        return True
     sensor_canvas=FigureCanvasTkAgg(sensor_fig,master=sensors); sensor_canvas.get_tk_widget().pack(fill='both',expand=True)
     sensor_toolbar=NavigationToolbar2Tk(sensor_canvas,sensors,pack_toolbar=False); sensor_toolbar.update(); sensor_toolbar.pack(fill='x')
     opts=ttk.Frame(left); opts.pack(fill='x')
@@ -701,6 +782,9 @@ def launch(demo=False):
         if tabs.select()==str(live):
             update_live(latest,stale or link.state!='CONNECTED',p,stat)
             draw_sparks(rows,stale or link.state!='CONNECTED')
+        if tabs.select()==str(sensors):
+            if update_scope(latest,stale,freeze.get()):
+                sensor_canvas.draw_idle()
         if rows and tabs.select() in (str(graphs),str(sensors)) and not freeze.get() and now-last_plot>=.12:
             end=rows[-1]['t_s']; start=max(0.,end-float(window.get())); shown=[r for r in rows if r['t_s']>=start]
             xs=[r['t_s'] for r in shown]
@@ -750,6 +834,17 @@ def self_test():
         for t in (0.,4.,9.):
             sample=parse_row(demo_mode_row(100,0,mode,t)); assert len(sample)==19
     sample=parse_row(demo_mode_row(100,0,'Calibration',0.)); assert not valid_signal(sample,'theta_deg') and not valid_signal(sample,'pos_pct')
+    for pwm in (0,1,250,512,1022,1023,-1,-250,-512,-1023):
+        x,y,duty,hi,lo=pwm_waveform(pwm)
+        assert len(x)==len(y) and x[0]==0 and x[-1]==200
+        assert all(a<=b for a,b in zip(x,x[1:])) and set(y)<={0,1}
+        actual_high=sum(b-a for a,b,level1,level2 in zip(x,x[1:],y,y[1:]) if level1==level2==1)
+        assert math.isclose(actual_high,4*hi,abs_tol=1e-9)
+        assert math.isclose(duty,100*abs(pwm)/1023) and math.isclose(hi+lo,50)
+    assert pwm_waveform(0)[1]==[0,0] and pwm_waveform(1023)[1]==[1,1]
+    try: pwm_waveform(1024); raise AssertionError('Invalid PWM accepted')
+    except ValueError: pass
+    print('PASS: PWM HIGH/LOW waveform, 20 kHz period, signed duty, zero/full output, invalid command.')
     print('PASS: all demo modes and validity masks.')
     print('PASS: CSV parser, gap counter, malformed data, parameters, recording, 32-bit wrap, reboot segment.')
 
