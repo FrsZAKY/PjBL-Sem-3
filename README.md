@@ -19,7 +19,7 @@ Vocational Faculty · Institut Teknologi Sepuluh Nopember (ITS), Indonesia
 
 A self-balancing cart-pole research platform combining custom electronics, real-time embedded control, experimental system identification, model-based controller tuning, and hardware validation.
 
-<img src="docs/assets/pcb-jlc.png" width="34%" alt="Custom C1 PCB, top view"> <img src="docs/assets/workbench.png" width="57%" alt="Python V9 Research Workbench dashboard preview">
+<img src="docs/assets/pcb-jlc.png" width="37%" alt="Custom C1 PCB, top view"> <img src="docs/assets/workbench.png" width="57%" alt="Python V9 Research Workbench dashboard preview">
 
 [Overview](#project-overview) · [Hardware](#hardware-design) · [Firmware](#firmware-architecture) · [Research](#system-identification) · [Results](#experimental-results) · [Usage](#getting-started) · [Team](#contributors-and-acknowledgements)
 
